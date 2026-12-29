@@ -15,11 +15,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compile single-file exe with .NET Framework csc
+      - name: Compile exe with .NET Framework csc (WinRT OCR via SDK contracts, reflection fallback)
         shell: pwsh
         run: |
           $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          $args = @(
+          $baseArgs = @(
             "/nologo", "/target:winexe", "/optimize+", "/out:sniprelay.exe",
             "/win32icon:sniprelay.ico",
             "/reference:System.dll",
@@ -28,32 +28,95 @@ jobs:
             "/reference:System.Windows.Forms.dll",
             "/reference:System.Web.Extensions.dll"
           )
-          # Proper WinRT compile for Windows.Media.Ocr when the Windows SDK
-          # metadata is present on the runner; otherwise Services.cs falls
-          # back to the reflection path (no WINRT_OCR define).
-          $winmd = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\UnionMetadata" `
-                     -Recurse -Filter Windows.winmd -ErrorAction SilentlyContinue |
-                   Sort-Object FullName -Descending | Select-Object -First 1
+          $sources = @("Program.cs", "Services.cs", "SettingsForm.cs", "AssemblyInfo.cs")
           $winrtDll = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.WindowsRuntime.dll"
-          if ($false) {
-            # Framework csc cannot consume the SDK UnionMetadata winmd
-            # (CS0234 Windows.Media.Ocr missing, verified in CI run
-            # 52618400467); Services.cs reflection path is used instead.
-            Write-Host "unused"
-          } else {
-            Write-Host "WinRT OCR: Windows.winmd not found, building reflection fallback"
+          $compiled = $false
+          # ShareX route: compile-time Windows.Media.Ocr via the
+          # Microsoft.Windows.SDK.Contracts NuGet package (Windows.winmd).
+          # The SDK UnionMetadata winmd failed with CS0234 under Framework csc
+          # (CI run 52618400467), so try the NuGet contracts and fall back to
+          # the reflection path if compilation fails -- never block release.
+          try {
+            $nupkg = "sdk-contracts.nupkg"
+            Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.contracts/10.0.26100.1/microsoft.windows.sdk.contracts.10.0.26100.1.nupkg" -OutFile $nupkg
+            Expand-Archive $nupkg -DestinationPath sdk-contracts -Force
+            $winmd = Get-ChildItem sdk-contracts -Recurse -Filter Windows.winmd |
+                     Select-Object -First 1
+            if ($winmd -and (Test-Path $winrtDll)) {
+              Write-Host "Trying WinRT OCR compile with $($winmd.FullName)"
+              & $csc @baseArgs "/define:WINRT_OCR" "/reference:$($winmd.FullName)" "/reference:$winrtDll" @sources
+              if ($LASTEXITCODE -eq 0) {
+                $compiled = $true
+                Write-Host "WinRT OCR: compiled path OK"
+              } else {
+                Write-Host "WinRT OCR: contracts compile failed ($LASTEXITCODE), falling back to reflection path"
+              }
+            }
+          } catch {
+            Write-Host "WinRT OCR: SDK contracts download/extract failed: $_ ; falling back to reflection path"
           }
-          $args += @("Program.cs", "Services.cs", "SettingsForm.cs", "AssemblyInfo.cs")
-          & $csc @args
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not $compiled) {
+            & $csc @baseArgs @sources
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host "Built with reflection Windows OCR fallback (Tesseract is the primary engine)"
+          }
           Get-Item sniprelay.exe | Select-Object Name, Length
+
+      - name: Bundle Tesseract OCR (UB-Mannheim build + tessdata_fast chi_sim/eng)
+        shell: pwsh
+        run: |
+          $setup = "tesseract-setup.exe"
+          Invoke-WebRequest -Uri "https://github.com/UB-Mannheim/tesseract/releases/download/v5.4.0.20240606/tesseract-ocr-w64-setup-5.4.0.20240606.exe" -OutFile $setup
+          # NSIS installer: extract without installing (7-Zip is on the runner).
+          & 7z x $setup -otesseract-extract -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force portable/tesseract/tessdata | Out-Null
+          Copy-Item tesseract-extract/tesseract.exe portable/tesseract/
+          Copy-Item tesseract-extract/*.dll portable/tesseract/
+          # Language data: tessdata_fast (smaller/faster than tessdata_best).
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/chi_sim.traineddata" -OutFile portable/tesseract/tessdata/chi_sim.traineddata
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/eng.traineddata" -OutFile portable/tesseract/tessdata/eng.traineddata
+          Copy-Item sniprelay.exe portable/
+          Copy-Item sniprelay.ini.example portable/
+          Copy-Item LICENSES.md portable/
+          Copy-Item README.md portable/
+          Get-ChildItem portable -Recurse | Measure-Object Length -Sum |
+            ForEach-Object { "portable folder: {0:N1} MB" -f ($_.Sum / 1MB) }
+
+      - name: OCR self-test with bundled Tesseract
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $bmp = New-Object System.Drawing.Bitmap 900, 160
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.Clear([System.Drawing.Color]::White)
+          $font = New-Object System.Drawing.Font "Arial", 48
+          $g.DrawString("SnipRelay OCR test 12345", $font, [System.Drawing.Brushes]::Black, 20, 40)
+          $g.Dispose()
+          $bmp.Save("ocr-test.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          $bmp.Dispose()
+          $out = & portable/tesseract/tesseract.exe ocr-test.png stdout -l eng --psm 6 --tessdata-dir portable/tesseract/tessdata
+          Write-Host "Tesseract output: $out"
+          if ($out -notmatch "SnipRelay" -or $out -notmatch "12345") {
+            Write-Error "OCR self-test FAILED: expected 'SnipRelay' and '12345'"
+            exit 1
+          }
+          Write-Host "OCR self-test PASSED"
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path portable/* -DestinationPath sniprelay-portable.zip -Force
+          Get-Item sniprelay-portable.zip, sniprelay.exe |
+            Select-Object Name, @{n="MB";e={[math]::Round($_.Length/1MB,2)}}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sniprelay-exe
+          name: sniprelay
           path: |
             sniprelay.exe
+            sniprelay-portable.zip
             sniprelay.ini.example
 
       - name: Publish release on tag
@@ -61,6 +124,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            sniprelay-portable.zip
             sniprelay.exe
             sniprelay.ini.example
           generate_release_notes: true

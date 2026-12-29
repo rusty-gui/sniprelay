@@ -8,8 +8,10 @@ hotkey_full=Ctrl+Shift+F
 save_dir=
 image_format=png
 
-# OCR engines tried in order: windows (built-in, offline), ocrspace (free API), ai (vision)
-ocr_order=windows,ocrspace,ai
+# OCR engines tried in order: tesseract (bundled offline, portable zip), windows (built-in), ocrspace (free API), ai (vision)
+ocr_order=tesseract,windows,ocrspace,ai
+# Empty = auto-detect tesseract\tesseract.exe next to sniprelay.exe
+tesseract_path=
 # Free key from https://ocr.space/ocrapi/freekey (helloworld = shared demo, rate-limited)
 ocrspace_key=helloworld
 # OCR language: auto | chs | eng

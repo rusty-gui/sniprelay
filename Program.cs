@@ -439,7 +439,7 @@ namespace SnipRelay
                 new string[] { "💾 保存", "Save", "保存到设置里的目录（未设置则弹出另存为）" },
                 new string[] { "📋 复制", "Copy", "复制图片到剪贴板" },
                 new string[] { "📌 钉住", "Pin", "钉在屏幕最前面：拖动移动，滚轮缩放，双击关闭" },
-                new string[] { "🔤 OCR", "OCR", "识别图片里的文字（Windows OCR → ocr.space → AI）" },
+                new string[] { "🔤 OCR", "OCR", "识别图片里的文字（Tesseract 离线 → Windows OCR → ocr.space → AI）" },
                 new string[] { "🌐 翻译", "Translate", "先 OCR 再翻译（Google 免费端点 → MyMemory → AI）" },
                 new string[] { "✕ 关闭", "Close", "关闭并丢弃这张截图" },
             };
@@ -778,13 +778,15 @@ namespace SnipRelay
 "  📌 钉住   截图悬浮置顶：拖动移动，滚轮缩放，Ctrl+滚轮调透明度，双击关闭，右键菜单有 OCR/翻译\n" +
 "  🔤 OCR    识别图片中的文字，结果可一键复制\n" +
 "  🌐 翻译   先 OCR 再翻译，中文→英文，其他→中文（目标语言可在设置改）\n" +
-"\n【OCR 三级引擎】（自动按顺序尝试，任一成功即用，失败会显示原因）\n" +
-"  1. Windows 内置 OCR：离线免费，需要系统装有对应语言的 OCR 语言包。\n" +
+"\n【OCR 四级引擎】（自动按顺序尝试，任一成功即用，失败会显示原因）\n" +
+"  1. Tesseract 离线 OCR：便携 zip 版自带中英引擎，离线免费，不依赖系统语言包。\n" +
+"     单 exe 版没有此引擎，请下载 sniprelay-portable.zip 解压使用。\n" +
+"  2. Windows 内置 OCR：离线免费，需要系统装有对应语言的 OCR 语言包。\n" +
 "     安装方法：设置 → 时间和语言 → 语言和区域 → 添加语言（中文/English），\n" +
 "     安装时勾选“光学字符识别”；已装语言可在其“语言选项”里补装。\n" +
-"  2. ocr.space 免费 API：默认用共享演示 key（限流）。到\n" +
+"  3. ocr.space 免费 API：默认用共享演示 key（限流）。到\n" +
 "     https://ocr.space/ocrapi/freekey 免费申请自己的 key 填入设置更稳定。\n" +
-"  3. AI 视觉：填自己的 OpenAI 兼容接口 key（OpenAI/DeepSeek/GLM 等）。\n" +
+"  4. AI 视觉：填自己的 OpenAI 兼容接口 key（OpenAI/DeepSeek/GLM 等）。\n" +
 "\n【翻译三级服务】（自动切换，结果窗口会标明用了哪个）\n" +
 "  1. Google 免费端点（默认，无需 key）\n" +
 "  2. MyMemory 免费 API（匿名额度按 IP 计算，共享网络下容易用完；填邮箱可提额）\n" +
@@ -792,8 +794,8 @@ namespace SnipRelay
 "\n【隐私】\n" +
 "  截图、钉图、保存、复制都在本机完成，不联网。\n" +
 "  只有你主动点 OCR / 翻译时，图片或文字才会发送到所选服务：\n" +
-"  Windows OCR 在本机识别不发送；ocr.space / Google / MyMemory / AI\n" +
-"  会收到相应图片或文字。介意的话可在设置里把 OCR 顺序只留 windows。\n" +
+"  Tesseract / Windows OCR 在本机识别不发送；ocr.space / Google / MyMemory / AI\n" +
+"  会收到相应图片或文字。介意的话可在设置里把 OCR 顺序只留 tesseract。\n" +
 "\n【设置文件】\n" +
 "  " + Config.ActivePath + "\n" +
 "  所有设置也可直接改这个 ini 文件，保存后下次截图即生效。\n" +
@@ -802,7 +804,7 @@ namespace SnipRelay
 "  OCR 识别不准？尽量框紧文字区域；小字程序会自动放大再识别。\n" +
 "  翻译失败？免费端点可能被限流，程序会自动切换到下一级；\n" +
 "  全部失败时窗口会列出每级原因，可填 AI key 兜底。\n" +
-"\nSnipRelay 是免费开源软件（MIT）。设计参考 ShareX、Flameshot、PinShot 的功能组合。";
+"\nSnipRelay 是免费开源软件（MIT）。OCR 引擎 Tesseract 为 Apache-2.0 开源项目；设计参考 ShareX、Flameshot、PinShot 的功能组合。";
             }
         }
     }

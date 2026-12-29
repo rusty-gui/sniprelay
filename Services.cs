@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -84,8 +85,10 @@ namespace SnipRelay
             new string[] { "# Empty save_dir = ask every time.", null },
             new string[] { "save_dir", "" },
             new string[] { "image_format", "png" },
-            new string[] { "# OCR engines tried in order: windows, ocrspace, ai", null },
-            new string[] { "ocr_order", "windows,ocrspace,ai" },
+            new string[] { "# OCR engines tried in order: tesseract (bundled, offline), windows, ocrspace, ai", null },
+            new string[] { "ocr_order", "tesseract,windows,ocrspace,ai" },
+            new string[] { "# Empty = auto-detect tesseract\\tesseract.exe next to this exe", null },
+            new string[] { "tesseract_path", "" },
             new string[] { "# Free key from https://ocr.space/ocrapi/freekey (helloworld = shared demo, rate-limited)", null },
             new string[] { "ocrspace_key", "helloworld" },
             new string[] { "# OCR language: auto | chs | eng", null },
@@ -255,12 +258,17 @@ namespace SnipRelay
     class OcrResult { public string Text; public string Engine; }
     class TranslateResult { public string Text; public string Provider; }
 
-    // ---------- OCR: Windows built-in -> ocr.space free API -> AI vision ----------
+    // ---------- OCR: Tesseract (bundled) -> Windows built-in -> ocr.space -> AI vision ----------
     static class OcrService
     {
         public static OcrResult Recognize(Bitmap img, Config cfg)
         {
-            string[] order = cfg.Get("ocr_order", "windows,ocrspace,ai").Split(',');
+            string orderText = cfg.Get("ocr_order", "tesseract,windows,ocrspace,ai");
+            // Migrate the v0.2 default so existing ini files get the bundled
+            // offline engine first (explicit custom orders are untouched).
+            if (orderText.Trim().ToLowerInvariant() == "windows,ocrspace,ai")
+                orderText = "tesseract,windows,ocrspace,ai";
+            string[] order = orderText.Split(',');
             List<string> errors = new List<string>();
             foreach (string raw in order)
             {
@@ -269,7 +277,8 @@ namespace SnipRelay
                 try
                 {
                     string text;
-                    if (engine == "windows") text = WindowsOcr(img, cfg);
+                    if (engine == "tesseract") text = TesseractOcr(img, cfg);
+                    else if (engine == "windows") text = WindowsOcr(img, cfg);
                     else if (engine == "ocrspace") text = OcrSpace(img, cfg);
                     else if (engine == "ai") text = AiOcr(img, cfg);
                     else continue;
@@ -284,7 +293,9 @@ namespace SnipRelay
             }
             throw new Exception("所有 OCR 引擎都失败了 / All OCR engines failed:\n\n• " +
                                 string.Join("\n• ", errors.ToArray()) +
-                                "\n\n提示：Windows OCR 需要系统装了对应语言的 OCR 语言包" +
+                                "\n\n提示：Tesseract 离线引擎在便携 zip 版的 tesseract 文件夹里" +
+                                "（单 exe 版没有，请下载 sniprelay-portable.zip 解压使用）；" +
+                                "Windows OCR 需要系统装了对应语言的 OCR 语言包" +
                                 "（设置→时间和语言→语言和区域→添加语言，勾选“光学字符识别”）；" +
                                 "ocr.space 可在 https://ocr.space/ocrapi/freekey 免费申请自己的 key 填到设置里；" +
                                 "也可以在设置里填 AI key 用视觉模型识别。");
@@ -292,13 +303,90 @@ namespace SnipRelay
 
         static string EngineName(string e)
         {
+            if (e == "tesseract") return "Tesseract 离线 OCR";
             if (e == "windows") return "Windows 内置 OCR";
             if (e == "ocrspace") return "ocr.space";
             if (e == "ai") return "AI 视觉";
             return e;
         }
 
-        // ---- level 1: Windows.Media.Ocr (compiled WinRT when SDK present, reflection otherwise) ----
+        // ---- level 1: Tesseract OCR (Apache-2.0), bundled in the portable zip ----
+        // Offline, no Windows language pack needed. Looks for tesseract.exe in
+        // <exe dir>\tesseract\, <exe dir>\, the tesseract_path setting, then PATH.
+        static string FindTesseract(Config cfg)
+        {
+            string custom = cfg.Get("tesseract_path", "");
+            if (custom.Length > 0 && File.Exists(custom)) return custom;
+            string dir = AppDomain.CurrentDomain.BaseDirectory;
+            string[] candidates = new string[]
+            {
+                Path.Combine(dir, "tesseract", "tesseract.exe"),
+                Path.Combine(dir, "tesseract.exe"),
+            };
+            foreach (string c in candidates)
+                if (File.Exists(c)) return c;
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string p in pathEnv.Split(';'))
+            {
+                try
+                {
+                    string c = Path.Combine(p.Trim(), "tesseract.exe");
+                    if (p.Trim().Length > 0 && File.Exists(c)) return c;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        static string TesseractOcr(Bitmap img, Config cfg)
+        {
+            string exe = FindTesseract(cfg);
+            if (exe == null)
+                throw new Exception("未找到 Tesseract 引擎（请用便携 zip 版，解压后 tesseract 文件夹与 exe 同目录）");
+            string tessdata = Path.Combine(Path.GetDirectoryName(exe), "tessdata");
+            string langPref = cfg.Get("ocr_language", "auto").ToLowerInvariant();
+            string lang = langPref == "eng" ? "eng" : "chi_sim+eng";
+            if (lang.IndexOf("chi_sim") >= 0 &&
+                !File.Exists(Path.Combine(tessdata, "chi_sim.traineddata")))
+                lang = "eng";
+            string tmp = Path.Combine(Path.GetTempPath(),
+                "sniprelay-ocr-" + Guid.NewGuid().ToString("N") + ".png");
+            try
+            {
+                using (Bitmap big = ImgUtil.UpscaleForOcr(img))
+                    big.Save(tmp, ImageFormat.Png);
+                string args = "\"" + tmp + "\" stdout -l " + lang + " --psm 6";
+                if (Directory.Exists(tessdata))
+                    args += " --tessdata-dir \"" + tessdata + "\"";
+                ProcessStartInfo psi = new ProcessStartInfo(exe, args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                psi.StandardErrorEncoding = Encoding.UTF8;
+                using (Process proc = Process.Start(psi))
+                {
+                    string stdout = proc.StandardOutput.ReadToEnd();
+                    string stderr = proc.StandardError.ReadToEnd();
+                    if (!proc.WaitForExit(60000))
+                    {
+                        try { proc.Kill(); } catch { }
+                        throw new Exception("Tesseract 超时 (60s)");
+                    }
+                    if (proc.ExitCode != 0)
+                        throw new Exception("Tesseract 退出码 " + proc.ExitCode + ": " +
+                            (stderr.Length > 300 ? stderr.Substring(0, 300) : stderr));
+                    return stdout;
+                }
+            }
+            finally
+            {
+                try { File.Delete(tmp); } catch { }
+            }
+        }
+
+        // ---- level 2: Windows.Media.Ocr (compiled WinRT when SDK present, reflection otherwise) ----
         static string WindowsOcr(Bitmap img, Config cfg)
         {
             using (Bitmap big = ImgUtil.UpscaleForOcr(img))

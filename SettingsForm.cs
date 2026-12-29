@@ -56,10 +56,11 @@ namespace SnipRelay
 
             y = Section(y, "OCR 文字识别（按顺序自动尝试）");
             ocrOrder = ComboRow(y, "引擎顺序",
-                new string[] { "windows,ocrspace,ai", "ocrspace,windows,ai",
-                               "windows,ai", "ocrspace,ai", "ai", "windows" },
-                cfg.Get("ocr_order", "windows,ocrspace,ai"),
-                "windows=系统内置(离线) ocrspace=免费API ai=AI视觉"); y += 34;
+                new string[] { "tesseract,windows,ocrspace,ai", "windows,tesseract,ocrspace,ai",
+                               "tesseract,ocrspace,ai", "tesseract", "windows,ocrspace,ai",
+                               "ocrspace,ai", "ai" },
+                cfg.Get("ocr_order", "tesseract,windows,ocrspace,ai"),
+                "tesseract=内置离线(便携zip) windows=系统内置 ocrspace=免费API ai=AI视觉"); y += 34;
             ocrspaceKey = Row(y, "ocr.space key", cfg.Get("ocrspace_key", "helloworld"),
                 "helloworld=演示key限流；免费申请 ocr.space/ocrapi/freekey"); y += 34;
             ocrLanguage = ComboRow(y, "OCR 语言",
