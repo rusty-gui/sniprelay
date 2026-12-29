@@ -1,0 +1,21 @@
+# Copy this file to sniprelay.ini next to sniprelay.exe and edit.
+# Everything is optional: defaults work with no key at all.
+
+# OCR: auto = Windows built-in OCR first, AI vision as fallback
+#      ai   = always use AI vision
+ocr_mode=auto
+
+# Translation provider: mymemory (free, no key) | libre | ai
+translate_provider=mymemory
+# Optional: a valid email raises the MyMemory free daily limit.
+mymemory_email=
+
+# LibreTranslate (only if translate_provider=libre)
+libre_base_url=https://libretranslate.com
+libre_api_key=
+
+# OpenAI-compatible AI (OCR vision and/or translation). Bring your own key.
+# Works with OpenAI, DeepSeek, GLM, SCNet, AMD Token Factory, etc.
+ai_base_url=https://api.openai.com/v1
+ai_model=gpt-4o-mini
+ai_api_key=

@@ -1,0 +1,4 @@
+*.exe
+sniprelay.ini
+bin/
+obj/
