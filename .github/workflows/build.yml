@@ -76,13 +76,41 @@ jobs:
           # Language data: tessdata_fast (smaller/faster than tessdata_best).
           Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/chi_sim.traineddata" -OutFile portable/tesseract/tessdata/chi_sim.traineddata
           Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/eng.traineddata" -OutFile portable/tesseract/tessdata/eng.traineddata
-          # Strip debug symbols (libtesseract alone is ~101 MB unstripped);
-          # the OCR self-test below verifies the stripped engine still works.
-          $strip = "C:\Program Files\Git\usr\bin\strip.exe"
-          if (Test-Path $strip) {
+          # Prune DLLs tesseract.exe does not actually depend on (the full
+          # UB-Mannheim bundle is ~166 MB incl. training/tool libraries).
+          # BFS over dumpbin /dependents; the OCR self-test below verifies
+          # the pruned engine still works.
+          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+                     Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1
+          if ($dumpbin) {
+            $dir = (Resolve-Path portable/tesseract).Path
+            $needed = New-Object System.Collections.Generic.HashSet[string]
+            $queue = New-Object System.Collections.Queue
+            $queue.Enqueue("tesseract.exe")
+            while ($queue.Count -gt 0) {
+              $name = $queue.Dequeue()
+              if (-not $needed.Add($name.ToLower())) { continue }
+              $file = Join-Path $dir $name
+              if (-not (Test-Path $file)) { continue }
+              $deps = & $dumpbin.FullName /dependents $file |
+                      Select-String -Pattern "^\s+([\w\.\-\+]+\.dll)\s*$" |
+                      ForEach-Object { $_.Matches[0].Groups[1].Value }
+              foreach ($d in $deps) { $queue.Enqueue($d) }
+            }
+            Get-ChildItem $dir -Filter *.dll | Where-Object {
+              -not $needed.Contains($_.Name.ToLower())
+            } | ForEach-Object { Write-Host "prune $($_.Name)"; Remove-Item $_.FullName }
+            Write-Host "kept DLLs: $($needed -join ', ')"
+          } else {
+            Write-Host "dumpbin not found, keeping all DLLs"
+          }
+          # Strip debug symbols if a strip tool is available.
+          $strip = Get-ChildItem "C:\Program Files\Git" -Recurse -Filter strip.exe -ErrorAction SilentlyContinue |
+                   Select-Object -First 1
+          if ($strip) {
             Get-ChildItem portable/tesseract -Include *.dll, tesseract.exe -Recurse |
-              ForEach-Object { & $strip $_.FullName }
-            Write-Host "stripped tesseract binaries"
+              ForEach-Object { & $strip.FullName $_.FullName }
+            Write-Host "stripped tesseract binaries with $($strip.FullName)"
           }
           Copy-Item sniprelay.exe portable/
           Copy-Item sniprelay.ini.example portable/
