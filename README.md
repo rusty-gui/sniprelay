@@ -1,67 +1,132 @@
 # SnipRelay
 
+![SnipRelay icon](sniprelay.png)
+
+一个小巧、免费、便携的 Windows 截图工具：**截图 · 钉图 · OCR 识别文字 · 翻译**。
+单文件 exe，免安装（.NET Framework 是 Windows 自带的），低内存（C# WinForms，不用 Electron）。
+
 A tiny, free, portable screenshot tool for Windows: capture, pin, OCR, translate.
-Single-file exe, no installer, no runtime to install (.NET Framework ships with Windows),
-low memory (C# WinForms, no Electron).
+Single-file exe, no installer, low memory.
 
-一个小巧免费的 Windows 便携截图工具：截图、钉图、OCR 识别、翻译。
-单文件 exe，免安装，低内存。
+## 下载 Download
 
-## Download
+到 [Releases](../../releases) 下载 `sniprelay.exe`，双击运行即可。程序常驻系统托盘，
+首次运行会弹出使用说明。所有设置在托盘右键菜单的「设置」里改，不用手动编辑配置文件。
 
-Grab `sniprelay.exe` from the [Releases](../../releases) page and run it. That's it.
-Optionally copy `sniprelay.ini.example` to `sniprelay.ini` next to the exe to configure
-OCR/translation providers.
+Grab `sniprelay.exe` from [Releases](../../releases) and run it. It lives in the
+system tray; first launch shows a welcome/help window.
 
-## Features
+## 使用方法
 
-- **Ctrl+Shift+A** — region capture: screen freezes, drag to select, Esc / right-click cancels
-- **Ctrl+Shift+F** — full-screen capture (all monitors)
-- After capture: **Save** PNG/JPEG, **Copy** to clipboard, **Pin**, **OCR**, **Translate**
-- **Pin**: always-on-top floating image — drag to move, mouse wheel to zoom,
-  opacity 40–100%, double-click to close, right-click menu (copy/save/OCR/translate)
-- **OCR**: Windows built-in OCR (`Windows.Media.Ocr`, Windows 10+, needs the OCR
-  language pack for your language) with automatic fallback to an OpenAI-compatible
-  AI vision model if you provide a key
-- **Translate**: Chinese ↔ English auto-detected.
-  - Default: [MyMemory](https://mymemory.translated.net) free API, no key
-    (anonymous limit ~5,000 chars/day per IP; set `mymemory_email` in the ini to raise it)
-  - Or [LibreTranslate](https://libretranslate.com) (public instance or your own)
-  - Or your own OpenAI-compatible AI key (OpenAI / DeepSeek / GLM / SCNet / ...)
-- Tray icon, optional start-with-Windows (off by default), single instance
+| 操作 | 说明 |
+|---|---|
+| **Ctrl+Shift+A** | 区域截图：屏幕冻结，拖拽选区，Esc / 右键取消（热键可在设置里改） |
+| **Ctrl+Shift+F** | 全屏截图（所有显示器） |
+| 双击托盘图标 | 区域截图 |
+| 右键托盘图标 | 设置 / 使用说明 / 开机自启 / 退出 |
 
-## Configuration (`sniprelay.ini`)
+截图后出现工具条：
 
-```ini
-ocr_mode=auto                ; auto | ai
-translate_provider=mymemory  ; mymemory | libre | ai
-mymemory_email=               ; optional, raises free limit
-libre_base_url=https://libretranslate.com
-libre_api_key=
-ai_base_url=https://api.openai.com/v1
-ai_model=gpt-4o-mini
-ai_api_key=                   ; your own key, never hard-coded
+- **💾 保存** — 保存 PNG/JPEG。设置里定了保存目录就直接存进去，没定则弹出另存为
+- **📋 复制** — 复制图片到剪贴板，可直接粘贴到微信、Word、浏览器
+- **📌 钉住** — 截图悬浮在所有窗口最前面：拖动移动，滚轮缩放，
+  Ctrl+滚轮调透明度，双击关闭，右键菜单可复制/保存/OCR/翻译
+- **🔤 OCR** — 识别图片里的文字，结果窗口可一键复制，并标明用了哪个引擎
+- **🌐 翻译** — 先 OCR 再翻译，中文→英文、其他→中文（目标语言可在设置改），
+  结果窗口标明 OCR 引擎和翻译服务，可一键复制译文
+
+## OCR：三级引擎自动回退
+
+按顺序尝试，任一成功即用；全部失败时会列出每一级的失败原因，不会静默。
+
+1. **Windows 内置 OCR**（`Windows.Media.Ocr`）— 离线、免费、不上传图片。
+   需要 Windows 10+ 且系统装有对应语言的 OCR 语言包（见下方 FAQ）。
+   程序会先把小图放大再识别，提高小字准确率（参考 ShareX 的 scale factor 做法）。
+2. **ocr.space 免费 API** — 默认用共享演示 key `helloworld`（限流）。
+   到 <https://ocr.space/ocrapi/freekey> 免费申请自己的 key 填入设置更稳定。
+   上传前自动放大 + JPEG 压缩。
+3. **AI 视觉** — 填自己的 OpenAI 兼容接口 key（OpenAI / DeepSeek / GLM / SCNet 等），
+   用视觉模型识别，准确率最高。
+
+引擎顺序可在设置里调整，也可以只留 `windows` 实现完全离线。
+
+## 翻译：三级服务自动切换
+
+1. **Google 免费端点**（默认，无需 key，长文本自动分段）
+2. **MyMemory 免费 API**（无需 key；匿名额度按 IP 计算，共享网络下容易用完，
+   在设置里填邮箱可提额）
+3. **AI 翻译**（用你自己的 OpenAI 兼容 key）
+
+> v0.1 默认用 MyMemory，实测在共享 IP 下额度很快耗尽导致翻译失败，
+> v0.2 起改为 Google 免费端点优先、其余自动兜底。
+
+## 设置
+
+托盘右键 →「设置」：热键（区域/全屏）、保存目录、图片格式、OCR 引擎顺序、
+ocr.space key、OCR 语言、翻译首选服务、目标语言、MyMemory 邮箱、
+AI 接口地址/模型/key、开机自启。保存即生效（热键会立即重新注册）。
+设置窗口里还有「测试翻译」按钮。配置存 `sniprelay.ini`（exe 同目录，
+不可写时自动改存 `%AppData%\SnipRelay\`），也可直接编辑该文件。
+
+## 隐私
+
+截图、钉图、保存、复制都在本机完成。**只有你主动点 OCR / 翻译时**，
+图片或文字才会发送到所选服务：Windows OCR 在本机识别不发送；
+ocr.space / Google / MyMemory / AI 会收到相应图片或文字。
+API key 只保存在本机 ini 文件里，不硬编码、不上传到本项目。
+
+## FAQ
+
+**OCR 提示没有语言包怎么办？**
+Windows 设置 → 时间和语言 → 语言和区域 → 添加语言（中文（简体）/ English），
+安装时勾选「光学字符识别」；已安装的语言可在其「语言选项」里补装 OCR 组件。
+装好后重启 SnipRelay。不想装也可以直接用 ocr.space 或 AI 引擎。
+
+**热键没反应？**
+可能被其他软件占用（程序会弹窗提示）。托盘右键 → 设置，换一个组合键，
+格式如 `Ctrl+Shift+A`、`Alt+F1`、`Ctrl+Alt+S`。
+
+**翻译失败？**
+免费端点可能被限流，程序会自动切换到下一级；全部失败时窗口会列出每级原因。
+填一个 AI key 可作最终兜底。
+
+**OCR 识别不准？**
+尽量框紧文字区域、避免包含复杂背景；小字程序会自动放大。
+手写体/艺术字建议用 AI 视觉引擎。
+
+**杀毒软件报毒？**
+exe 未做代码签名（签名证书收费），SmartScreen 可能提示「未知发布者」，
+点「更多信息 → 仍要运行」。源码完全公开，可自行编译核对。
+
+## 从源码构建 Build from source
+
+GitHub Actions（`windows-latest`）用 .NET Framework 的 `csc.exe` 编译，
+无项目文件、无 NuGet。若 runner 上有 Windows SDK 的 `Windows.winmd`，
+会正规引用 WinRT 编译 Windows OCR（`/define:WINRT_OCR`），否则自动用反射路径。
+图标由 `tools/make_icon.py` 程序绘制生成多尺寸 `.ico` 并嵌入 exe。
+
 ```
-
-## Build from source
-
-The exe is built by GitHub Actions (`windows-latest`) with the .NET Framework
-`csc.exe` — one `Program.cs`, no project file, no NuGet:
-
-```
-csc /target:winexe /optimize+ /out:sniprelay.exe ^
+csc /target:winexe /optimize+ /out:sniprelay.exe /win32icon:sniprelay.ico ^
   /reference:System.dll /reference:System.Core.dll ^
   /reference:System.Drawing.dll /reference:System.Windows.Forms.dll ^
-  /reference:System.Web.Extensions.dll Program.cs
+  /reference:System.Web.Extensions.dll ^
+  Program.cs Services.cs SettingsForm.cs AssemblyInfo.cs
 ```
 
-## Known limitations
+## 已知限制
 
-- Windows 10/11 only (built-in OCR needs Win10+ and its language pack;
-  without it, configure an AI key for OCR).
-- Hotkeys are fixed (Ctrl+Shift+A / F) in this version.
-- No annotation/drawing tools yet; no scrolling capture.
-- MyMemory free tier has a daily character limit.
+- 仅 Windows（内置 OCR 需 Win10+ 及语言包；没有时自动走 ocr.space / AI）。
+- 暂无标注绘画、滚动长截图。
+- 免费翻译/OCR 端点有各自的限流政策，不保证长期可用；AI key 兜底最稳。
+- exe 未代码签名。
+
+## 致谢 / 参考
+
+功能组合与做法参考了以下开源项目（只学习方法，未复制代码）：
+
+- [ShareX](https://github.com/ShareX/ShareX) — Windows 内置 OCR + 语言选择 + 放大倍数、热键系统
+- [Flameshot](https://github.com/flameshot-org/flameshot) — 截图工具条与钉图交互
+- [PinShot](https://github.com/AFK-surf/pinshot) — 钉图 OCR/翻译、Google 免费端点与自备 AI key 的翻译方案
 
 ## License
 

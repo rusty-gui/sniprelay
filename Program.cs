@@ -3,12 +3,8 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
-using System.Net;
-using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
-using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -16,44 +12,74 @@ namespace SnipRelay
 {
     static class Program
     {
+        public const string Version = "0.2.0";
+
         [STAThread]
         static void Main()
         {
             bool created;
             using (Mutex m = new Mutex(true, "SnipRelaySingleInstance", out created))
             {
-                if (!created) { MessageBox.Show("SnipRelay is already running in the tray.", "SnipRelay"); return; }
+                if (!created)
+                {
+                    MessageBox.Show("SnipRelay 已经在托盘里运行了。\nSnipRelay is already running in the tray.",
+                        "SnipRelay", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                System.Net.ServicePointManager.SecurityProtocol =
+                    System.Net.SecurityProtocolType.Tls12;
                 Application.Run(new TrayApp());
+            }
+        }
+
+        static Icon cachedIcon;
+        public static Icon AppIcon
+        {
+            get
+            {
+                if (cachedIcon == null)
+                {
+                    try { cachedIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+                    catch { }
+                    if (cachedIcon == null) cachedIcon = SystemIcons.Application;
+                }
+                return cachedIcon;
             }
         }
     }
 
-    // ---------- config ----------
-    class Config
+    // ---------- hotkey parsing: "Ctrl+Shift+A" ----------
+    static class HotkeyUtil
     {
-        public Dictionary<string, string> V = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        public static string IniPath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "sniprelay.ini"); } }
-        public static Config Load()
+        public const uint MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_SHIFT = 0x4, MOD_WIN = 0x8;
+
+        public static bool TryParse(string text, out uint mod, out uint vk)
         {
-            Config c = new Config();
-            try
+            mod = 0; vk = 0;
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            string[] parts = text.Split('+');
+            for (int i = 0; i < parts.Length; i++)
             {
-                if (File.Exists(IniPath))
-                    foreach (string raw in File.ReadAllLines(IniPath, Encoding.UTF8))
-                    {
-                        string line = raw.Trim();
-                        if (line.Length == 0 || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
-                        int i = line.IndexOf('=');
-                        if (i > 0) c.V[line.Substring(0, i).Trim()] = line.Substring(i + 1).Trim();
-                    }
+                string p = parts[i].Trim();
+                if (p.Length == 0) return false;
+                string low = p.ToLowerInvariant();
+                if (low == "ctrl" || low == "control") mod |= MOD_CONTROL;
+                else if (low == "shift") mod |= MOD_SHIFT;
+                else if (low == "alt") mod |= MOD_ALT;
+                else if (low == "win" || low == "windows") mod |= MOD_WIN;
+                else
+                {
+                    if (vk != 0) return false; // two main keys
+                    Keys k;
+                    try { k = (Keys)Enum.Parse(typeof(Keys), p, true); }
+                    catch { return false; }
+                    vk = (uint)k;
+                }
             }
-            catch { }
-            return c;
+            return vk != 0;
         }
-        public string Get(string k, string d) { string v; return V.TryGetValue(k, out v) && v.Length > 0 ? v : d; }
     }
 
     // ---------- tray + hotkeys ----------
@@ -61,10 +87,12 @@ namespace SnipRelay
     {
         [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
         [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
-        const uint MOD_CONTROL = 0x2, MOD_SHIFT = 0x4;
+
         NotifyIcon tray;
         HotkeyWindow win;
+        ToolStripMenuItem autostartItem;
         public static Config Cfg = Config.Load();
+        public static TrayApp Instance;
 
         class HotkeyWindow : NativeWindow
         {
@@ -79,61 +107,120 @@ namespace SnipRelay
 
         public TrayApp()
         {
+            Instance = this;
             win = new HotkeyWindow();
-            win.Pressed += delegate(int id) { if (id == 1) CaptureRegion(); else if (id == 2) CaptureFull(); };
-            RegisterHotKey(win.Handle, 1, MOD_CONTROL | MOD_SHIFT, (uint)Keys.A);
-            RegisterHotKey(win.Handle, 2, MOD_CONTROL | MOD_SHIFT, (uint)Keys.F);
+            win.Pressed += delegate(int id)
+            {
+                if (id == 1) CaptureRegion();
+                else if (id == 2) CaptureFull();
+            };
+            string hotkeyError = RegisterHotkeys();
 
             ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Items.Add("Region capture  Ctrl+Shift+A", null, delegate { CaptureRegion(); });
-            menu.Items.Add("Full screen  Ctrl+Shift+F", null, delegate { CaptureFull(); });
+            menu.Items.Add("区域截图 Region capture", null, delegate { CaptureRegion(); });
+            menu.Items.Add("全屏截图 Full screen", null, delegate { CaptureFull(); });
             menu.Items.Add(new ToolStripSeparator());
-            ToolStripMenuItem auto = new ToolStripMenuItem("Start with Windows");
-            auto.Checked = IsAutoStart();
-            auto.Click += delegate { SetAutoStart(!auto.Checked); auto.Checked = IsAutoStart(); };
-            menu.Items.Add(auto);
-            menu.Items.Add("Open config folder", null, delegate
+            menu.Items.Add("设置 Settings...", null, delegate { ShowSettings(); });
+            menu.Items.Add("使用说明 / 关于 Help & About", null, delegate { AboutForm.ShowAbout(); });
+            autostartItem = new ToolStripMenuItem("开机自启 Start with Windows");
+            autostartItem.Checked = IsAutoStart();
+            autostartItem.Click += delegate
             {
-                try { System.Diagnostics.Process.Start(AppDomain.CurrentDomain.BaseDirectory); } catch { }
+                SetAutoStart(!autostartItem.Checked);
+                autostartItem.Checked = IsAutoStart();
+                Cfg.Set("autostart", autostartItem.Checked ? "1" : "0");
+                try { Cfg.Save(); } catch { }
+            };
+            menu.Items.Add(autostartItem);
+            menu.Items.Add("打开配置文件夹 Open config folder", null, delegate
+            {
+                try
+                {
+                    string dir = Path.GetDirectoryName(Config.ActivePath);
+                    System.Diagnostics.Process.Start(dir);
+                }
+                catch { }
             });
-            menu.Items.Add("Exit", null, delegate { ExitApp(); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("退出 Exit", null, delegate { ExitApp(); });
 
             tray = new NotifyIcon();
-            tray.Icon = MakeIcon();
-            tray.Text = "SnipRelay — Ctrl+Shift+A capture";
+            tray.Icon = Program.AppIcon;
+            tray.Text = "SnipRelay — " + Cfg.Get("hotkey_region", "Ctrl+Shift+A") + " 区域截图";
             tray.ContextMenuStrip = menu;
             tray.Visible = true;
             tray.DoubleClick += delegate { CaptureRegion(); };
-            tray.ShowBalloonTip(2500, "SnipRelay", "Ctrl+Shift+A region capture, Ctrl+Shift+F full screen.", ToolTipIcon.Info);
+
+            if (!Cfg.GetBool("first_run_done", false))
+            {
+                Cfg.Set("first_run_done", "1");
+                try { Cfg.Save(); } catch { }
+                AboutForm.ShowAbout(true);
+            }
+            else
+            {
+                tray.ShowBalloonTip(2500, "SnipRelay",
+                    Cfg.Get("hotkey_region", "Ctrl+Shift+A") + " 区域截图，" +
+                    Cfg.Get("hotkey_full", "Ctrl+Shift+F") + " 全屏。右键托盘图标可打开设置。",
+                    ToolTipIcon.Info);
+            }
+            if (hotkeyError != null)
+                MessageBox.Show(hotkeyError, "SnipRelay 热键", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
-        static Icon MakeIcon()
+        public string RegisterHotkeys()
         {
-            using (Bitmap b = new Bitmap(32, 32))
-            using (Graphics g = Graphics.FromImage(b))
+            UnregisterHotKey(win.Handle, 1);
+            UnregisterHotKey(win.Handle, 2);
+            List<string> errors = new List<string>();
+            uint mod, vk;
+            string region = Cfg.Get("hotkey_region", "Ctrl+Shift+A");
+            string full = Cfg.Get("hotkey_full", "Ctrl+Shift+F");
+            if (!HotkeyUtil.TryParse(region, out mod, out vk))
+                errors.Add("区域截图热键格式不对：" + region);
+            else if (!RegisterHotKey(win.Handle, 1, mod, vk))
+                errors.Add("区域截图热键 " + region + " 注册失败（可能被其他软件占用），请在设置里换一个。");
+            if (!HotkeyUtil.TryParse(full, out mod, out vk))
+                errors.Add("全屏截图热键格式不对：" + full);
+            else if (!RegisterHotKey(win.Handle, 2, mod, vk))
+                errors.Add("全屏截图热键 " + full + " 注册失败（可能被其他软件占用），请在设置里换一个。");
+            if (tray != null)
+                tray.Text = "SnipRelay — " + region + " 区域截图";
+            return errors.Count > 0 ? string.Join("\n", errors.ToArray()) : null;
+        }
+
+        public void ShowSettings()
+        {
+            using (SettingsForm f = new SettingsForm(Cfg))
             {
-                g.Clear(Color.FromArgb(24, 24, 32));
-                using (Pen p = new Pen(Color.FromArgb(80, 220, 160), 3))
+                if (f.ShowDialog() == DialogResult.OK)
                 {
-                    g.DrawRectangle(p, 5, 5, 22, 22);
-                    g.DrawLine(p, 16, 2, 16, 10); g.DrawLine(p, 16, 22, 16, 30);
-                    g.DrawLine(p, 2, 16, 10, 16); g.DrawLine(p, 22, 16, 30, 16);
+                    Cfg = Config.Load();
+                    string err = RegisterHotkeys();
+                    SetAutoStart(Cfg.GetBool("autostart", false));
+                    if (autostartItem != null) autostartItem.Checked = IsAutoStart();
+                    if (err != null)
+                        MessageBox.Show(err, "SnipRelay 热键", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
-                return Icon.FromHandle(b.GetHicon());
             }
         }
 
-        bool IsAutoStart()
-        {
-            try { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
-                return k != null && k.GetValue("SnipRelay") != null; }
-            catch { return false; }
-        }
-        void SetAutoStart(bool on)
+        public static bool IsAutoStart()
         {
             try
             {
-                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Run"))
+                    return k != null && k.GetValue("SnipRelay") != null;
+            }
+            catch { return false; }
+        }
+        public static void SetAutoStart(bool on)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Run"))
                 {
                     if (on) k.SetValue("SnipRelay", "\"" + Application.ExecutablePath + "\"");
                     else k.DeleteValue("SnipRelay", false);
@@ -144,8 +231,10 @@ namespace SnipRelay
 
         void ExitApp()
         {
-            UnregisterHotKey(win.Handle, 1); UnregisterHotKey(win.Handle, 2);
-            tray.Visible = false; tray.Dispose();
+            UnregisterHotKey(win.Handle, 1);
+            UnregisterHotKey(win.Handle, 2);
+            tray.Visible = false;
+            tray.Dispose();
             ExitThread();
         }
 
@@ -161,8 +250,7 @@ namespace SnipRelay
         void CaptureFull()
         {
             Cfg = Config.Load();
-            Bitmap shot = GrabScreen();
-            ShowToolbar(shot);
+            ShowToolbar(GrabScreen());
         }
 
         void CaptureRegion()
@@ -171,7 +259,8 @@ namespace SnipRelay
             Bitmap frozen = GrabScreen();
             using (OverlayForm ov = new OverlayForm(frozen))
             {
-                if (ov.ShowDialog() == DialogResult.OK && ov.Selection.Width > 2 && ov.Selection.Height > 2)
+                if (ov.ShowDialog() == DialogResult.OK &&
+                    ov.Selection.Width > 2 && ov.Selection.Height > 2)
                 {
                     Bitmap crop = frozen.Clone(ov.Selection, PixelFormat.Format32bppArgb);
                     frozen.Dispose();
@@ -196,17 +285,18 @@ namespace SnipRelay
         Point start, cur;
         bool dragging;
         public Rectangle Selection;
+
         public OverlayForm(Bitmap frozen)
         {
             this.frozen = frozen;
-            Rectangle vs = SystemInformation.VirtualScreen;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
-            Bounds = vs;
+            Bounds = SystemInformation.VirtualScreen;
             TopMost = true;
             DoubleBuffered = true;
             Cursor = Cursors.Cross;
             KeyPreview = true;
+            Icon = Program.AppIcon;
         }
         protected override void OnKeyDown(KeyEventArgs e)
         {
@@ -246,7 +336,7 @@ namespace SnipRelay
                 if (r.Width > 0 && r.Height > 0)
                 {
                     g.DrawImage(frozen, r, r, GraphicsUnit.Pixel);
-                    using (Pen p = new Pen(Color.FromArgb(80, 220, 160), 2))
+                    using (Pen p = new Pen(Color.FromArgb(45, 212, 191), 2))
                         g.DrawRectangle(p, r);
                     string label = r.Width + " x " + r.Height;
                     using (Font f = new Font("Segoe UI", 10))
@@ -263,10 +353,57 @@ namespace SnipRelay
             }
             else
             {
-                using (Font f = new Font("Segoe UI", 12))
+                using (Font f = new Font("Microsoft YaHei UI", 12))
                 using (SolidBrush fg = new SolidBrush(Color.White))
-                    g.DrawString("Drag to select region   ·   Esc / right-click to cancel", f, fg, 16, 14);
+                    g.DrawString("拖拽选择截图区域 · Esc / 右键取消   Drag to select · Esc to cancel",
+                        f, fg, 16, 14);
             }
+        }
+    }
+
+    // ---------- shared async runner with busy state ----------
+    static class BusyRunner
+    {
+        public static void Run(Form owner, string busyText, Func<string[]> work,
+                               Action<string[]> onDone)
+        {
+            Form busy = new Form();
+            busy.Text = "SnipRelay";
+            busy.Icon = Program.AppIcon;
+            busy.FormBorderStyle = FormBorderStyle.FixedDialog;
+            busy.ControlBox = false;
+            busy.TopMost = true;
+            busy.StartPosition = FormStartPosition.CenterScreen;
+            busy.ClientSize = new Size(340, 80);
+            Label label = new Label();
+            label.Text = busyText;
+            label.Font = new Font("Microsoft YaHei UI", 10);
+            label.Bounds = new Rectangle(16, 26, 308, 30);
+            label.TextAlign = ContentAlignment.MiddleCenter;
+            busy.Controls.Add(label);
+            busy.Show(owner);
+
+            Thread t = new Thread(delegate()
+            {
+                string[] result;
+                try { result = work(); }
+                catch (Exception ex) { result = new string[] { "ERROR", ex.Message }; }
+                try
+                {
+                    owner.BeginInvoke((MethodInvoker)delegate
+                    {
+                        busy.Close();
+                        busy.Dispose();
+                        if (result.Length > 0 && result[0] == "ERROR")
+                            MessageBox.Show(result.Length > 1 ? result[1] : "未知错误",
+                                "SnipRelay", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        else onDone(result);
+                    });
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
         }
     }
 
@@ -275,53 +412,63 @@ namespace SnipRelay
     {
         Bitmap img;
         PictureBox preview;
+        ToolTip tips = new ToolTip();
+
         public ToolbarForm(Bitmap img)
         {
             this.img = img;
-            Text = "SnipRelay";
+            Text = "SnipRelay 截图 " + img.Width + "x" + img.Height;
+            Icon = Program.AppIcon;
+            Font = new Font("Microsoft YaHei UI", 9);
             FormBorderStyle = FormBorderStyle.FixedToolWindow;
             TopMost = true;
             StartPosition = FormStartPosition.CenterScreen;
-            int pw = Math.Min(img.Width, 720);
+            int pw = Math.Min(img.Width, 760);
             int ph = (int)(img.Height * (pw / (double)img.Width));
             ph = Math.Max(60, Math.Min(ph, 480));
-            ClientSize = new Size(pw + 16, ph + 52);
             preview = new PictureBox();
             preview.Bounds = new Rectangle(8, 8, pw, ph);
             preview.SizeMode = PictureBoxSizeMode.Zoom;
             preview.Image = img;
+            preview.BackColor = Color.FromArgb(32, 32, 40);
             Controls.Add(preview);
 
-            string[] labels = { "Save", "Copy", "Pin", "OCR", "Translate", "Close" };
-            int x = 8;
-            foreach (string label in labels)
+            // label, action, tooltip
+            string[][] buttons = new string[][]
             {
-                Button b = new Button();
-                b.Text = label;
-                b.Bounds = new Rectangle(x, ph + 14, 92, 30);
-                string act = label;
-                b.Click += delegate { Do(act); };
-                Controls.Add(b);
-                x += 98;
+                new string[] { "💾 保存", "Save", "保存到设置里的目录（未设置则弹出另存为）" },
+                new string[] { "📋 复制", "Copy", "复制图片到剪贴板" },
+                new string[] { "📌 钉住", "Pin", "钉在屏幕最前面：拖动移动，滚轮缩放，双击关闭" },
+                new string[] { "🔤 OCR", "OCR", "识别图片里的文字（Windows OCR → ocr.space → AI）" },
+                new string[] { "🌐 翻译", "Translate", "先 OCR 再翻译（Google 免费端点 → MyMemory → AI）" },
+                new string[] { "✕ 关闭", "Close", "关闭并丢弃这张截图" },
+            };
+            int x = 8;
+            foreach (string[] b in buttons)
+            {
+                Button btn = new Button();
+                btn.Text = b[0];
+                btn.Bounds = new Rectangle(x, ph + 14, 104, 34);
+                btn.FlatStyle = FlatStyle.System;
+                string act = b[1];
+                btn.Click += delegate { Do(act); };
+                tips.SetToolTip(btn, b[2]);
+                Controls.Add(btn);
+                x += 110;
             }
-            ClientSize = new Size(Math.Max(pw + 16, x + 4), ph + 52);
+            ClientSize = new Size(Math.Max(pw + 16, x + 4), ph + 56);
         }
+
         void Do(string act)
         {
             try
             {
-                if (act == "Save")
+                if (act == "Save") SaveImage(img);
+                else if (act == "Copy")
                 {
-                    using (SaveFileDialog d = new SaveFileDialog())
-                    {
-                        d.Filter = "PNG image|*.png|JPEG image|*.jpg";
-                        d.FileName = "snip-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".png";
-                        if (d.ShowDialog() == DialogResult.OK)
-                            img.Save(d.FileName, d.FileName.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase)
-                                ? ImageFormat.Jpeg : ImageFormat.Png);
-                    }
+                    Clipboard.SetImage(img);
+                    Text = "SnipRelay — 已复制到剪贴板 ✓";
                 }
-                else if (act == "Copy") { Clipboard.SetImage(img); }
                 else if (act == "Pin")
                 {
                     PinForm pin = new PinForm((Bitmap)img.Clone());
@@ -330,23 +477,80 @@ namespace SnipRelay
                 }
                 else if (act == "OCR")
                 {
-                    string text = OcrService.Recognize(img, TrayApp.Cfg);
-                    TextDialog.ShowText("OCR result", text);
+                    Bitmap copy = (Bitmap)img.Clone();
+                    Config cfg = TrayApp.Cfg;
+                    BusyRunner.Run(this, "正在识别文字 OCR…",
+                        delegate
+                        {
+                            OcrResult r = OcrService.Recognize(copy, cfg);
+                            return new string[] { r.Engine, r.Text };
+                        },
+                        delegate(string[] r)
+                        {
+                            copy.Dispose();
+                            TextDialog.ShowText("OCR 结果（" + r[0] + "）", r[1]);
+                        });
                 }
                 else if (act == "Translate")
                 {
-                    string text = OcrService.Recognize(img, TrayApp.Cfg);
-                    string translated = TranslateService.Translate(text, TrayApp.Cfg);
-                    TextDialog.ShowText("Translation", "Original:\n" + text + "\n\nTranslated:\n" + translated);
+                    Bitmap copy = (Bitmap)img.Clone();
+                    Config cfg = TrayApp.Cfg;
+                    BusyRunner.Run(this, "正在 OCR + 翻译…",
+                        delegate
+                        {
+                            OcrResult ocr = OcrService.Recognize(copy, cfg);
+                            TranslateResult tr = TranslateService.Translate(ocr.Text, cfg);
+                            return new string[] { ocr.Engine, tr.Provider, ocr.Text, tr.Text };
+                        },
+                        delegate(string[] r)
+                        {
+                            copy.Dispose();
+                            TextDialog.ShowText("翻译（OCR: " + r[0] + " · 翻译: " + r[1] + "）",
+                                "原文 Original:\n" + r[2] + "\n\n译文 Translated:\n" + r[3], r[3]);
+                        });
                 }
                 else if (act == "Close") Close();
             }
-            catch (Exception ex) { MessageBox.Show(ex.Message, "SnipRelay"); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "SnipRelay", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
+
+        public static void SaveImage(Bitmap img)
+        {
+            Config cfg = TrayApp.Cfg;
+            string fmt = cfg.Get("image_format", "png").ToLowerInvariant();
+            bool jpeg = fmt == "jpg" || fmt == "jpeg";
+            string ext = jpeg ? ".jpg" : ".png";
+            string name = "snip-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ext;
+            string dir = cfg.Get("save_dir", "");
+            if (dir.Length > 0 && Directory.Exists(dir))
+            {
+                string path = Path.Combine(dir, name);
+                img.Save(path, jpeg ? ImageFormat.Jpeg : ImageFormat.Png);
+                MessageBox.Show("已保存：\n" + path, "SnipRelay",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            using (SaveFileDialog d = new SaveFileDialog())
+            {
+                d.Filter = "PNG 图片|*.png|JPEG 图片|*.jpg";
+                d.FileName = name;
+                if (dir.Length > 0 && Directory.Exists(dir)) d.InitialDirectory = dir;
+                if (d.ShowDialog() == DialogResult.OK)
+                    img.Save(d.FileName,
+                        d.FileName.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                        d.FileName.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase)
+                            ? ImageFormat.Jpeg : ImageFormat.Png);
+            }
+        }
+
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             preview.Image = null;
             img.Dispose();
+            tips.Dispose();
             base.OnFormClosed(e);
         }
     }
@@ -358,9 +562,12 @@ namespace SnipRelay
         double scale = 1.0;
         Point dragStart;
         bool dragging;
+
         public PinForm(Bitmap img)
         {
             this.img = img;
+            Icon = Program.AppIcon;
+            Font = new Font("Microsoft YaHei UI", 9);
             FormBorderStyle = FormBorderStyle.None;
             TopMost = true;
             ShowInTaskbar = false;
@@ -368,42 +575,45 @@ namespace SnipRelay
             ClientSize = new Size(img.Width, img.Height);
             DoubleBuffered = true;
             Cursor = Cursors.SizeAll;
+
             ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Items.Add("Copy image", null, delegate { Clipboard.SetImage(img); });
-            menu.Items.Add("Save PNG...", null, delegate
-            {
-                using (SaveFileDialog d = new SaveFileDialog())
-                {
-                    d.Filter = "PNG image|*.png";
-                    d.FileName = "pin-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".png";
-                    if (d.ShowDialog() == DialogResult.OK) img.Save(d.FileName, ImageFormat.Png);
-                }
-            });
-            menu.Items.Add("OCR", null, delegate
-            {
-                try { TextDialog.ShowText("OCR result", OcrService.Recognize(img, TrayApp.Cfg)); }
-                catch (Exception ex) { MessageBox.Show(ex.Message, "SnipRelay"); }
-            });
-            menu.Items.Add("Translate", null, delegate
-            {
-                try
-                {
-                    string t = OcrService.Recognize(img, TrayApp.Cfg);
-                    TextDialog.ShowText("Translation", "Original:\n" + t + "\n\nTranslated:\n" +
-                        TranslateService.Translate(t, TrayApp.Cfg));
-                }
-                catch (Exception ex) { MessageBox.Show(ex.Message, "SnipRelay"); }
-            });
+            menu.Items.Add("📋 复制图片", null, delegate { Clipboard.SetImage(img); });
+            menu.Items.Add("💾 保存图片", null, delegate { ToolbarForm.SaveImage(img); });
+            menu.Items.Add("🔤 OCR 识别文字", null, delegate { RunOcr(false); });
+            menu.Items.Add("🌐 翻译", null, delegate { RunOcr(true); });
             menu.Items.Add(new ToolStripSeparator());
             foreach (int pct in new int[] { 100, 80, 60, 40 })
             {
                 int p = pct;
-                menu.Items.Add("Opacity " + p + "%", null, delegate { Opacity = p / 100.0; });
+                menu.Items.Add("透明度 " + p + "%", null, delegate { Opacity = p / 100.0; });
             }
-            menu.Items.Add("Reset size", null, delegate { scale = 1.0; ApplyScale(); });
-            menu.Items.Add("Close pin", null, delegate { Close(); });
+            menu.Items.Add("重置大小", null, delegate { scale = 1.0; ApplyScale(); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("关闭钉图（双击也可以）", null, delegate { Close(); });
             ContextMenuStrip = menu;
         }
+
+        void RunOcr(bool translate)
+        {
+            Bitmap copy = (Bitmap)img.Clone();
+            Config cfg = TrayApp.Cfg;
+            BusyRunner.Run(this, translate ? "正在 OCR + 翻译…" : "正在识别文字 OCR…",
+                delegate
+                {
+                    OcrResult ocr = OcrService.Recognize(copy, cfg);
+                    if (!translate) return new string[] { ocr.Engine, "", ocr.Text, "" };
+                    TranslateResult tr = TranslateService.Translate(ocr.Text, cfg);
+                    return new string[] { ocr.Engine, tr.Provider, ocr.Text, tr.Text };
+                },
+                delegate(string[] r)
+                {
+                    copy.Dispose();
+                    if (!translate) TextDialog.ShowText("OCR 结果（" + r[0] + "）", r[2]);
+                    else TextDialog.ShowText("翻译（OCR: " + r[0] + " · 翻译: " + r[1] + "）",
+                        "原文 Original:\n" + r[2] + "\n\n译文 Translated:\n" + r[3], r[3]);
+                });
+        }
+
         void ApplyScale()
         {
             ClientSize = new Size(Math.Max(40, (int)(img.Width * scale)),
@@ -417,12 +627,18 @@ namespace SnipRelay
         protected override void OnMouseMove(MouseEventArgs e)
         {
             if (dragging)
-                Location = new Point(Location.X + e.X - dragStart.X, Location.Y + e.Y - dragStart.Y);
+                Location = new Point(Location.X + e.X - dragStart.X,
+                                     Location.Y + e.Y - dragStart.Y);
         }
         protected override void OnMouseUp(MouseEventArgs e) { dragging = false; }
         protected override void OnMouseDoubleClick(MouseEventArgs e) { Close(); }
         protected override void OnMouseWheel(MouseEventArgs e)
         {
+            if ((ModifierKeys & Keys.Control) == Keys.Control)
+            {
+                Opacity = Math.Max(0.2, Math.Min(1.0, Opacity + (e.Delta > 0 ? 0.05 : -0.05)));
+                return;
+            }
             scale *= e.Delta > 0 ? 1.1 : 0.9;
             if (scale < 0.1) scale = 0.1;
             if (scale > 4) scale = 4;
@@ -431,7 +647,7 @@ namespace SnipRelay
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.DrawImage(img, ClientRectangle);
-            using (Pen p = new Pen(Color.FromArgb(80, 220, 160), 1))
+            using (Pen p = new Pen(Color.FromArgb(45, 212, 191), 1))
                 e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
         }
         protected override void OnFormClosed(FormClosedEventArgs e)
@@ -444,279 +660,150 @@ namespace SnipRelay
     // ---------- text result dialog ----------
     class TextDialog : Form
     {
-        public static void ShowText(string title, string text)
+        public static void ShowText(string title, string text) { ShowText(title, text, text); }
+
+        public static void ShowText(string title, string text, string copyText)
         {
-            using (TextDialog d = new TextDialog(title, text)) d.ShowDialog();
+            using (TextDialog d = new TextDialog(title, text, copyText)) d.ShowDialog();
         }
-        TextDialog(string title, string text)
+
+        TextDialog(string title, string text, string copyText)
         {
             Text = title;
+            Icon = Program.AppIcon;
+            Font = new Font("Microsoft YaHei UI", 10);
             TopMost = true;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(560, 420);
+            ClientSize = new Size(580, 440);
             TextBox box = new TextBox();
             box.Multiline = true;
             box.ReadOnly = true;
             box.ScrollBars = ScrollBars.Vertical;
-            box.Bounds = new Rectangle(8, 8, 544, 360);
-            box.Text = text;
+            box.Bounds = new Rectangle(10, 10, 560, 368);
+            box.Text = text.Replace("\n", "\r\n");
             Controls.Add(box);
             Button copy = new Button();
-            copy.Text = "Copy all";
-            copy.Bounds = new Rectangle(8, 376, 100, 32);
-            copy.Click += delegate { Clipboard.SetText(text); };
+            copy.Text = "📋 复制" + (copyText != text ? "译文" : "全部");
+            copy.Bounds = new Rectangle(10, 390, 130, 36);
+            copy.Click += delegate
+            {
+                if (copyText.Length > 0) Clipboard.SetText(copyText);
+                copy.Text = "✓ 已复制";
+            };
             Controls.Add(copy);
             Button close = new Button();
-            close.Text = "Close";
-            close.Bounds = new Rectangle(452, 376, 100, 32);
+            close.Text = "关闭";
+            close.Bounds = new Rectangle(460, 390, 110, 36);
             close.Click += delegate { Close(); };
             Controls.Add(close);
+            AcceptButton = close;
         }
     }
 
-    // ---------- HTTP helper ----------
-    static class Http
+    // ---------- help / about ----------
+    class AboutForm : Form
     {
-        public static string Get(string url)
-        {
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-            req.UserAgent = "SnipRelay/0.1";
-            req.Timeout = 30000;
-            using (WebResponse resp = req.GetResponse())
-            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                return sr.ReadToEnd();
-        }
-        public static string PostJson(string url, string json, string apiKey)
-        {
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-            req.Method = "POST";
-            req.ContentType = "application/json";
-            req.UserAgent = "SnipRelay/0.1";
-            req.Timeout = 60000;
-            if (!string.IsNullOrEmpty(apiKey))
-                req.Headers[HttpRequestHeader.Authorization] = "Bearer " + apiKey;
-            byte[] body = Encoding.UTF8.GetBytes(json);
-            req.ContentLength = body.Length;
-            using (Stream s = req.GetRequestStream()) s.Write(body, 0, body.Length);
-            try
-            {
-                using (WebResponse resp = req.GetResponse())
-                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                    return sr.ReadToEnd();
-            }
-            catch (WebException ex)
-            {
-                if (ex.Response != null)
-                    using (StreamReader sr = new StreamReader(ex.Response.GetResponseStream(), Encoding.UTF8))
-                        throw new Exception("HTTP error: " + sr.ReadToEnd());
-                throw;
-            }
-        }
-        public static object Json(string s)
-        {
-            return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(s);
-        }
-        public static string JsonString(object o)
-        {
-            return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(o);
-        }
-        public static Dictionary<string, object> Obj(object o)
-        {
-            return o as Dictionary<string, object>;
-        }
-    }
+        public static void ShowAbout() { ShowAbout(false); }
 
-    // ---------- OCR: Windows built-in (WinRT, dynamic) or AI vision ----------
-    static class OcrService
-    {
-        public static string Recognize(Bitmap img, Config cfg)
+        public static void ShowAbout(bool welcome)
         {
-            string mode = cfg.Get("ocr_mode", "auto").ToLowerInvariant();
-            if (mode == "ai") return AiOcr(img, cfg);
-            string err = null;
-            try
-            {
-                string t = WinRtOcr(img);
-                if (!string.IsNullOrWhiteSpace(t)) return t.Trim();
-                err = "Windows OCR returned no text.";
-            }
-            catch (Exception ex) { err = ex.Message; }
-            if (!string.IsNullOrEmpty(cfg.Get("ai_api_key", "")))
-                return AiOcr(img, cfg);
-            throw new Exception("OCR unavailable: " + err +
-                "\n\nTip: Windows OCR needs the OCR language pack (Settings > Time & language > Language), " +
-                "or set ai_api_key in sniprelay.ini for AI vision OCR.");
+            using (AboutForm f = new AboutForm(welcome)) f.ShowDialog();
         }
 
-        // Dynamic WinRT call so no Windows.winmd reference is needed at compile time.
-        static string WinRtOcr(Bitmap img)
+        AboutForm(bool welcome)
         {
-            Type engineType = Type.GetType("Windows.Media.Ocr.OcrEngine, Windows, ContentType=WindowsRuntime");
-            if (engineType == null) throw new Exception("Windows.Media.Ocr not found (Windows 10+ required).");
-            MethodInfo tryCreate = engineType.GetMethod("TryCreateFromUserProfileLanguages",
-                BindingFlags.Public | BindingFlags.Static);
-            object engine = tryCreate.Invoke(null, null);
-            if (engine == null) throw new Exception("No OCR language available for your profile languages.");
+            Text = welcome ? "欢迎使用 SnipRelay" : "SnipRelay 使用说明 / 关于";
+            Icon = Program.AppIcon;
+            Font = new Font("Microsoft YaHei UI", 10);
+            TopMost = true;
+            StartPosition = FormStartPosition.CenterScreen;
+            ClientSize = new Size(640, 560);
 
-            // Bitmap -> PNG bytes -> InMemoryRandomAccessStream -> BitmapDecoder -> SoftwareBitmap
-            byte[] png;
-            using (MemoryStream ms = new MemoryStream())
+            PictureBox logo = new PictureBox();
+            logo.Bounds = new Rectangle(16, 14, 64, 64);
+            logo.SizeMode = PictureBoxSizeMode.Zoom;
+            try { logo.Image = Program.AppIcon.ToBitmap(); } catch { }
+            Controls.Add(logo);
+
+            Label title = new Label();
+            title.Text = "SnipRelay v" + Program.Version + " — 免费便携截图工具";
+            title.Font = new Font("Microsoft YaHei UI", 15, FontStyle.Bold);
+            title.Bounds = new Rectangle(92, 22, 530, 34);
+            Controls.Add(title);
+            Label sub = new Label();
+            sub.Text = "截图 · 钉图 · OCR 识别文字 · 翻译，单文件 exe 免安装。";
+            sub.Bounds = new Rectangle(94, 56, 530, 24);
+            Controls.Add(sub);
+
+            TextBox box = new TextBox();
+            box.Multiline = true;
+            box.ReadOnly = true;
+            box.ScrollBars = ScrollBars.Vertical;
+            box.Bounds = new Rectangle(16, 92, 608, 404);
+            box.Text = HelpText.Replace("\n", "\r\n");
+            Controls.Add(box);
+
+            Button settings = new Button();
+            settings.Text = "⚙ 打开设置";
+            settings.Bounds = new Rectangle(16, 508, 140, 38);
+            settings.Click += delegate
             {
-                img.Save(ms, ImageFormat.Png);
-                png = ms.ToArray();
-            }
-            Type streamType = Type.GetType("Windows.Storage.Streams.InMemoryRandomAccessStream, Windows, ContentType=WindowsRuntime");
-            object stream = Activator.CreateInstance(streamType);
-            Type writerType = Type.GetType("Windows.Storage.Streams.DataWriter, Windows, ContentType=WindowsRuntime");
-            object writer = Activator.CreateInstance(writerType, stream);
-            writerType.GetMethod("WriteBytes").Invoke(writer, new object[] { png });
-            Await(writerType.GetMethod("StoreAsync").Invoke(writer, null));
-            writerType.GetMethod("DetachStream").Invoke(writer, null);
-            streamType.GetProperty("Position").SetValue(stream, (ulong)0, null);
-
-            Type decoderType = Type.GetType("Windows.Graphics.Imaging.BitmapDecoder, Windows, ContentType=WindowsRuntime");
-            object decoder = Await(decoderType.GetMethod("CreateAsync", new Type[] {
-                Type.GetType("Windows.Storage.Streams.IRandomAccessStream, Windows, ContentType=WindowsRuntime") })
-                .Invoke(null, new object[] { stream }));
-            object softwareBitmap = Await(decoderType.GetMethod("GetSoftwareBitmapAsync").Invoke(decoder, null));
-
-            object result = Await(engineType.GetMethod("RecognizeAsync").Invoke(engine, new object[] { softwareBitmap }));
-            object text = result.GetType().GetProperty("Text").GetValue(result, null);
-            return text == null ? "" : text.ToString();
-        }
-
-        // IAsyncOperation<T> -> Task<T> via System.Runtime.WindowsRuntime, reflected.
-        static object Await(object asyncOp)
-        {
-            Assembly asm = Assembly.Load("System.Runtime.WindowsRuntime, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089");
-            Type ext = asm.GetType("System.WindowsRuntimeSystemExtensions");
-            foreach (MethodInfo mi in ext.GetMethods(BindingFlags.Public | BindingFlags.Static))
-            {
-                if (mi.Name == "AsTask" && mi.IsGenericMethodDefinition)
-                {
-                    Type resultType = asyncOp.GetType().GetInterfaces()[0].GetGenericArguments()[0];
-                    object task = mi.MakeGenericMethod(resultType).Invoke(null, new object[] { asyncOp });
-                    Type taskType = task.GetType();
-                    taskType.GetMethod("Wait", new Type[] { typeof(int) }).Invoke(task, new object[] { 30000 });
-                    return taskType.GetProperty("Result").GetValue(task, null);
-                }
-            }
-            throw new Exception("AsTask extension not found.");
-        }
-
-        static string AiOcr(Bitmap img, Config cfg)
-        {
-            string baseUrl = cfg.Get("ai_base_url", "https://api.openai.com/v1").TrimEnd('/');
-            string model = cfg.Get("ai_model", "gpt-4o-mini");
-            string key = cfg.Get("ai_api_key", "");
-            if (key.Length == 0) throw new Exception("ai_api_key is empty in sniprelay.ini.");
-            string b64;
-            using (MemoryStream ms = new MemoryStream())
-            {
-                img.Save(ms, ImageFormat.Png);
-                b64 = Convert.ToBase64String(ms.ToArray());
-            }
-            var payload = new Dictionary<string, object>
-            {
-                { "model", model },
-                { "messages", new object[] {
-                    new Dictionary<string, object> {
-                        { "role", "user" },
-                        { "content", new object[] {
-                            new Dictionary<string, object> { { "type", "text" },
-                                { "text", "Extract all text from this image exactly as written. Output only the text." } },
-                            new Dictionary<string, object> { { "type", "image_url" },
-                                { "image_url", new Dictionary<string, object> {
-                                    { "url", "data:image/png;base64," + b64 } } } }
-                        } }
-                    }
-                } }
+                Close();
+                if (TrayApp.Instance != null) TrayApp.Instance.ShowSettings();
             };
-            string resp = Http.PostJson(baseUrl + "/chat/completions", Http.JsonString(payload), key);
-            return ExtractChatText(resp);
+            Controls.Add(settings);
+
+            Button close = new Button();
+            close.Text = welcome ? "开始使用" : "关闭";
+            close.Bounds = new Rectangle(484, 508, 140, 38);
+            close.Click += delegate { Close(); };
+            Controls.Add(close);
+            AcceptButton = close;
         }
 
-        public static string ExtractChatText(string resp)
+        public static string HelpText
         {
-            Dictionary<string, object> root = Http.Obj(Http.Json(resp));
-            object[] choices = (object[])root["choices"];
-            Dictionary<string, object> msg = Http.Obj(Http.Obj(choices[0])["message"]);
-            return msg["content"].ToString().Trim();
-        }
-    }
-
-    // ---------- translation ----------
-    static class TranslateService
-    {
-        static bool IsMostlyChinese(string s)
-        {
-            int zh = 0, total = 0;
-            foreach (char ch in s)
+            get
             {
-                if (char.IsLetter(ch)) total++;
-                if (ch >= 0x4E00 && ch <= 0x9FFF) zh++;
+                Config cfg = TrayApp.Cfg;
+                return
+"【快捷键】（可在设置里修改）\n" +
+"  " + cfg.Get("hotkey_region", "Ctrl+Shift+A") + "    区域截图（拖拽选区，Esc/右键取消）\n" +
+"  " + cfg.Get("hotkey_full", "Ctrl+Shift+F") + "    全屏截图\n" +
+"  双击托盘图标      区域截图\n" +
+"  右键托盘图标      设置 / 说明 / 开机自启 / 退出\n" +
+"\n【截图后工具条】\n" +
+"  💾 保存   保存为 PNG/JPEG（设置里可定目录和格式）\n" +
+"  📋 复制   复制图片到剪贴板，可直接粘贴到微信/Word 等\n" +
+"  📌 钉住   截图悬浮置顶：拖动移动，滚轮缩放，Ctrl+滚轮调透明度，双击关闭，右键菜单有 OCR/翻译\n" +
+"  🔤 OCR    识别图片中的文字，结果可一键复制\n" +
+"  🌐 翻译   先 OCR 再翻译，中文→英文，其他→中文（目标语言可在设置改）\n" +
+"\n【OCR 三级引擎】（自动按顺序尝试，任一成功即用，失败会显示原因）\n" +
+"  1. Windows 内置 OCR：离线免费，需要系统装有对应语言的 OCR 语言包。\n" +
+"     安装方法：设置 → 时间和语言 → 语言和区域 → 添加语言（中文/English），\n" +
+"     安装时勾选“光学字符识别”；已装语言可在其“语言选项”里补装。\n" +
+"  2. ocr.space 免费 API：默认用共享演示 key（限流）。到\n" +
+"     https://ocr.space/ocrapi/freekey 免费申请自己的 key 填入设置更稳定。\n" +
+"  3. AI 视觉：填自己的 OpenAI 兼容接口 key（OpenAI/DeepSeek/GLM 等）。\n" +
+"\n【翻译三级服务】（自动切换，结果窗口会标明用了哪个）\n" +
+"  1. Google 免费端点（默认，无需 key）\n" +
+"  2. MyMemory 免费 API（匿名额度按 IP 计算，共享网络下容易用完；填邮箱可提额）\n" +
+"  3. AI 翻译（用你自己的 key）\n" +
+"\n【隐私】\n" +
+"  截图、钉图、保存、复制都在本机完成，不联网。\n" +
+"  只有你主动点 OCR / 翻译时，图片或文字才会发送到所选服务：\n" +
+"  Windows OCR 在本机识别不发送；ocr.space / Google / MyMemory / AI\n" +
+"  会收到相应图片或文字。介意的话可在设置里把 OCR 顺序只留 windows。\n" +
+"\n【设置文件】\n" +
+"  " + Config.ActivePath + "\n" +
+"  所有设置也可直接改这个 ini 文件，保存后下次截图即生效。\n" +
+"\n【常见问题】\n" +
+"  热键没反应？可能被其他软件占用，右键托盘 → 设置，换一个组合键。\n" +
+"  OCR 识别不准？尽量框紧文字区域；小字程序会自动放大再识别。\n" +
+"  翻译失败？免费端点可能被限流，程序会自动切换到下一级；\n" +
+"  全部失败时窗口会列出每级原因，可填 AI key 兜底。\n" +
+"\nSnipRelay 是免费开源软件（MIT）。设计参考 ShareX、Flameshot、PinShot 的功能组合。";
             }
-            return total > 0 && zh * 2 > total;
-        }
-
-        public static string Translate(string text, Config cfg)
-        {
-            if (string.IsNullOrWhiteSpace(text)) return "";
-            bool zh = IsMostlyChinese(text);
-            string src = zh ? "zh" : "en";
-            string dst = zh ? "en" : "zh";
-            string provider = cfg.Get("translate_provider", "mymemory").ToLowerInvariant();
-            if (provider == "ai") return AiTranslate(text, src, dst, cfg);
-            if (provider == "libre") return Libre(text, src, dst, cfg);
-            return MyMemory(text, src, dst, cfg);
-        }
-
-        // Free, no key. Anonymous limit ~5000 chars/day per IP (more with a valid email param).
-        static string MyMemory(string text, string src, string dst, Config cfg)
-        {
-            string langpair = src + "|" + dst;
-            if (src == "zh") langpair = "zh-CN|en";
-            if (dst == "zh") langpair = "en|zh-CN";
-            string url = "https://api.mymemory.translated.net/get?q=" + Uri.EscapeDataString(text) +
-                         "&langpair=" + Uri.EscapeDataString(langpair);
-            string email = cfg.Get("mymemory_email", "");
-            if (email.Length > 0) url += "&de=" + Uri.EscapeDataString(email);
-            Dictionary<string, object> root = Http.Obj(Http.Json(Http.Get(url)));
-            Dictionary<string, object> data = Http.Obj(root["responseData"]);
-            return data["translatedText"].ToString();
-        }
-
-        static string Libre(string text, string src, string dst, Config cfg)
-        {
-            string baseUrl = cfg.Get("libre_base_url", "https://libretranslate.com").TrimEnd('/');
-            var payload = new Dictionary<string, object>
-            {
-                { "q", text }, { "source", src }, { "target", dst }, { "format", "text" }
-            };
-            string key = cfg.Get("libre_api_key", "");
-            if (key.Length > 0) payload["api_key"] = key;
-            Dictionary<string, object> root = Http.Obj(Http.Json(
-                Http.PostJson(baseUrl + "/translate", Http.JsonString(payload), "")));
-            return root["translatedText"].ToString();
-        }
-
-        static string AiTranslate(string text, string src, string dst, Config cfg)
-        {
-            string baseUrl = cfg.Get("ai_base_url", "https://api.openai.com/v1").TrimEnd('/');
-            string model = cfg.Get("ai_model", "gpt-4o-mini");
-            string key = cfg.Get("ai_api_key", "");
-            if (key.Length == 0) throw new Exception("ai_api_key is empty in sniprelay.ini.");
-            string prompt = "Translate the following text from " + src + " to " + dst +
-                            ". Output only the translation.\n\n" + text;
-            var payload = new Dictionary<string, object>
-            {
-                { "model", model },
-                { "messages", new object[] {
-                    new Dictionary<string, object> { { "role", "user" }, { "content", prompt } }
-                } }
-            };
-            string resp = Http.PostJson(baseUrl + "/chat/completions", Http.JsonString(payload), key);
-            return OcrService.ExtractChatText(resp);
         }
     }
 }

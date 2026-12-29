@@ -18,14 +18,33 @@ jobs:
       - name: Compile single-file exe with .NET Framework csc
         shell: pwsh
         run: |
-          $csc = Get-ChildItem "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -ErrorAction Stop
-          & $csc.FullName /nologo /target:winexe /optimize+ /out:sniprelay.exe `
-            /reference:System.dll `
-            /reference:System.Core.dll `
-            /reference:System.Drawing.dll `
-            /reference:System.Windows.Forms.dll `
-            /reference:System.Web.Extensions.dll `
-            Program.cs
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $args = @(
+            "/nologo", "/target:winexe", "/optimize+", "/out:sniprelay.exe",
+            "/win32icon:sniprelay.ico",
+            "/reference:System.dll",
+            "/reference:System.Core.dll",
+            "/reference:System.Drawing.dll",
+            "/reference:System.Windows.Forms.dll",
+            "/reference:System.Web.Extensions.dll"
+          )
+          # Proper WinRT compile for Windows.Media.Ocr when the Windows SDK
+          # metadata is present on the runner; otherwise Services.cs falls
+          # back to the reflection path (no WINRT_OCR define).
+          $winmd = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\UnionMetadata" `
+                     -Recurse -Filter Windows.winmd -ErrorAction SilentlyContinue |
+                   Sort-Object FullName -Descending | Select-Object -First 1
+          $winrtDll = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.WindowsRuntime.dll"
+          if ($winmd -and (Test-Path $winrtDll)) {
+            Write-Host "WinRT OCR: using $($winmd.FullName)"
+            $args += "/define:WINRT_OCR"
+            $args += "/reference:$($winmd.FullName)"
+            $args += "/reference:$winrtDll"
+          } else {
+            Write-Host "WinRT OCR: Windows.winmd not found, building reflection fallback"
+          }
+          $args += @("Program.cs", "Services.cs", "SettingsForm.cs", "AssemblyInfo.cs")
+          & $csc @args
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item sniprelay.exe | Select-Object Name, Length
 

@@ -1,21 +1,32 @@
-# Copy this file to sniprelay.ini next to sniprelay.exe and edit.
-# Everything is optional: defaults work with no key at all.
+# SnipRelay settings. Copy to sniprelay.ini next to sniprelay.exe,
+# or just use tray icon -> Settings (recommended). Everything is optional.
 
-# OCR: auto = Windows built-in OCR first, AI vision as fallback
-#      ai   = always use AI vision
-ocr_mode=auto
+hotkey_region=Ctrl+Shift+A
+hotkey_full=Ctrl+Shift+F
 
-# Translation provider: mymemory (free, no key) | libre | ai
-translate_provider=mymemory
+# Empty save_dir = ask every time. image_format: png | jpg
+save_dir=
+image_format=png
+
+# OCR engines tried in order: windows (built-in, offline), ocrspace (free API), ai (vision)
+ocr_order=windows,ocrspace,ai
+# Free key from https://ocr.space/ocrapi/freekey (helloworld = shared demo, rate-limited)
+ocrspace_key=helloworld
+# OCR language: auto | chs | eng
+ocr_language=auto
+
+# Translation provider tried first, others are automatic fallbacks: google | mymemory | ai
+translate_provider=google
+# auto = Chinese->English, others->Chinese. Or zh-CN / en / ja / ko ...
+target_language=auto
 # Optional: a valid email raises the MyMemory free daily limit.
 mymemory_email=
 
-# LibreTranslate (only if translate_provider=libre)
-libre_base_url=https://libretranslate.com
-libre_api_key=
-
-# OpenAI-compatible AI (OCR vision and/or translation). Bring your own key.
+# OpenAI-compatible AI (vision OCR and/or translation). Bring your own key.
 # Works with OpenAI, DeepSeek, GLM, SCNet, AMD Token Factory, etc.
 ai_base_url=https://api.openai.com/v1
 ai_model=gpt-4o-mini
 ai_api_key=
+
+autostart=0
+first_run_done=0
