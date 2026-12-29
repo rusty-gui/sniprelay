@@ -35,11 +35,11 @@ jobs:
                      -Recurse -Filter Windows.winmd -ErrorAction SilentlyContinue |
                    Sort-Object FullName -Descending | Select-Object -First 1
           $winrtDll = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.WindowsRuntime.dll"
-          if ($winmd -and (Test-Path $winrtDll)) {
-            Write-Host "WinRT OCR: using $($winmd.FullName)"
-            $args += "/define:WINRT_OCR"
-            $args += "/reference:$($winmd.FullName)"
-            $args += "/reference:$winrtDll"
+          if ($false) {
+            # Framework csc cannot consume the SDK UnionMetadata winmd
+            # (CS0234 Windows.Media.Ocr missing, verified in CI run
+            # 52618400467); Services.cs reflection path is used instead.
+            Write-Host "unused"
           } else {
             Write-Host "WinRT OCR: Windows.winmd not found, building reflection fallback"
           }
