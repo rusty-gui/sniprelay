@@ -105,8 +105,14 @@ jobs:
             Write-Host "dumpbin not found, keeping all DLLs"
           }
           # Strip debug symbols if a strip tool is available.
-          $strip = Get-ChildItem "C:\Program Files\Git" -Recurse -Filter strip.exe -ErrorAction SilentlyContinue |
-                   Select-Object -First 1
+          $strip = @("C:\Program Files\LLVM\bin\llvm-strip.exe",
+                     "C:\msys64\usr\bin\strip.exe") |
+                   Where-Object { Test-Path $_ } |
+                   ForEach-Object { Get-Item $_ } | Select-Object -First 1
+          if (-not $strip) {
+            $strip = Get-ChildItem "C:\Program Files\Git" -Recurse -Filter strip.exe -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+          }
           if ($strip) {
             Get-ChildItem portable/tesseract -Include *.dll, tesseract.exe -Recurse |
               ForEach-Object { & $strip.FullName $_.FullName }
