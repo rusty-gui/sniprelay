@@ -76,6 +76,14 @@ jobs:
           # Language data: tessdata_fast (smaller/faster than tessdata_best).
           Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/chi_sim.traineddata" -OutFile portable/tesseract/tessdata/chi_sim.traineddata
           Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/eng.traineddata" -OutFile portable/tesseract/tessdata/eng.traineddata
+          # Strip debug symbols (libtesseract alone is ~101 MB unstripped);
+          # the OCR self-test below verifies the stripped engine still works.
+          $strip = "C:\Program Files\Git\usr\bin\strip.exe"
+          if (Test-Path $strip) {
+            Get-ChildItem portable/tesseract -Include *.dll, tesseract.exe -Recurse |
+              ForEach-Object { & $strip $_.FullName }
+            Write-Host "stripped tesseract binaries"
+          }
           Copy-Item sniprelay.exe portable/
           Copy-Item sniprelay.ini.example portable/
           Copy-Item LICENSES.md portable/
