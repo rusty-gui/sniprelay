@@ -242,7 +242,7 @@ namespace SnipRelay
                         if (c.FormatID == ImageFormat.Jpeg.Guid) codec = c;
                     using (EncoderParameters p = new EncoderParameters(1))
                     {
-                        p.Param[0] = new EncoderParameter(Encoder.Quality, 88L);
+                        p.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 88L);
                         img.Save(ms, codec, p);
                     }
                 }
