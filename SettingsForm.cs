@@ -13,7 +13,8 @@ namespace SnipRelay
         TextBox hotkeyRegion, hotkeyFull, saveDir, ocrspaceKey, mymemoryEmail;
         TextBox aiBase, aiModel, aiKey;
         ComboBox imageFormat, ocrOrder, ocrLanguage, translateProvider, targetLanguage;
-        CheckBox autostart;
+        ComboBox themeMode, translateMode;
+        CheckBox autostart, ocrPreload, ocrParallel;
         Label status;
 
         public SettingsForm(Config cfg)
@@ -21,7 +22,7 @@ namespace SnipRelay
             this.cfg = cfg;
             Text = "SnipRelay 设置 Settings";
             Icon = Program.AppIcon;
-            Font = new Font("Microsoft YaHei UI", 9);
+            Theme.Apply(this);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
@@ -37,7 +38,7 @@ namespace SnipRelay
 
             y = Section(y, "保存 Saving");
             saveDir = Row(y, "保存目录", cfg.Get("save_dir", ""), "留空 = 每次弹出另存为");
-            Button browse = new Button();
+            UiButton browse = new UiButton();
             browse.Text = "浏览…";
             browse.Bounds = new Rectangle(512, y - 2, 84, 28);
             browse.Click += delegate
@@ -77,7 +78,11 @@ namespace SnipRelay
                 cfg.Get("target_language", "auto"),
                 "auto=中文→英文，其他→中文"); y += 34;
             mymemoryEmail = Row(y, "MyMemory 邮箱", cfg.Get("mymemory_email", ""),
-                "可选，填了可提高免费额度"); y += 42;
+                "可选，填了可提高免费额度"); y += 34;
+            translateMode = ComboRow(y, "翻译显示",
+                new string[] { "inplace", "text" },
+                cfg.Get("translate_mode", "inplace"),
+                "inplace=译文原位替换在截图上 text=只显示译文窗口"); y += 42;
 
             y = Section(y, "AI 接口（OpenAI 兼容，用于 AI OCR / AI 翻译，自备 key）");
             aiBase = Row(y, "接口地址", cfg.Get("ai_base_url", "https://api.openai.com/v1"),
@@ -88,55 +93,75 @@ namespace SnipRelay
             aiKey.UseSystemPasswordChar = true;
             y += 42;
 
+            y = Section(y, "外观与速度 Appearance & Speed");
+            themeMode = ComboRow(y, "主题",
+                new string[] { "auto", "dark", "light" }, cfg.Get("theme", "auto"),
+                "auto=跟随 Windows 深色/浅色"); y += 34;
+            ocrPreload = new CheckBox();
+            ocrPreload.Text = "截图后后台预识别 OCR（点 OCR/翻译直接出结果）";
+            ocrPreload.Bounds = new Rectangle(150, y, 440, 26);
+            ocrPreload.Checked = cfg.GetBool("ocr_preload", true);
+            ocrPreload.ForeColor = Theme.Text;
+            Controls.Add(ocrPreload);
+            y += 30;
+            ocrParallel = new CheckBox();
+            ocrParallel.Text = "Tesseract 与 Windows OCR 并行竞速（先完成者胜）";
+            ocrParallel.Bounds = new Rectangle(150, y, 440, 26);
+            ocrParallel.Checked = cfg.GetBool("ocr_parallel", true);
+            ocrParallel.ForeColor = Theme.Text;
+            Controls.Add(ocrParallel);
+            y += 38;
+
             autostart = new CheckBox();
             autostart.Text = "开机自启 Start with Windows";
             autostart.Bounds = new Rectangle(150, y, 300, 26);
             autostart.Checked = TrayApp.IsAutoStart();
+            autostart.ForeColor = Theme.Text;
             Controls.Add(autostart);
             y += 36;
 
             status = new Label();
             status.Bounds = new Rectangle(16, y, 588, 40);
-            status.ForeColor = Color.FromArgb(13, 84, 84);
+            status.ForeColor = Theme.SubText;
             status.Text = "配置文件：" + Config.ActivePath;
             Controls.Add(status);
             y += 44;
 
-            Button test = new Button();
+            UiButton test = new UiButton();
             test.Text = "测试翻译";
             test.Bounds = new Rectangle(16, y, 110, 36);
             test.Click += delegate { TestTranslate(); };
             Controls.Add(test);
 
-            Button help = new Button();
+            UiButton help = new UiButton();
             help.Text = "使用说明";
             help.Bounds = new Rectangle(136, y, 110, 36);
             help.Click += delegate { AboutForm.ShowAbout(); };
             Controls.Add(help);
 
-            Button save = new Button();
-            save.Text = "💾 保存并生效";
+            UiButton save = new UiButton();
+            save.Primary = true;
+            save.Glyph = "\uE74E";
+            save.Text = "保存并生效";
             save.Bounds = new Rectangle(372, y, 130, 36);
             save.Click += delegate { SaveSettings(); };
             Controls.Add(save);
 
-            Button cancel = new Button();
+            UiButton cancel = new UiButton();
             cancel.Text = "取消";
             cancel.Bounds = new Rectangle(512, y, 92, 36);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             Controls.Add(cancel);
 
             ClientSize = new Size(620, y + 56);
-            AcceptButton = save;
-            CancelButton = cancel;
         }
 
         int Section(int y, string text)
         {
             Label l = new Label();
             l.Text = text;
-            l.Font = new Font("Microsoft YaHei UI", 10, FontStyle.Bold);
-            l.ForeColor = Color.FromArgb(13, 84, 84);
+            l.Font = Theme.UiCjk(10.5f, FontStyle.Bold);
+            l.ForeColor = Theme.Accent;
             l.Bounds = new Rectangle(16, y, 588, 24);
             Controls.Add(l);
             return y + 28;
@@ -150,8 +175,10 @@ namespace SnipRelay
             l.Text = label;
             l.Bounds = new Rectangle(16, y + 3, 128, 22);
             l.TextAlign = ContentAlignment.MiddleRight;
+            l.ForeColor = Theme.SubText;
             Controls.Add(l);
             TextBox t = new TextBox();
+            Theme.StyleInput(t);
             t.Text = value;
             t.Bounds = new Rectangle(150, y, 350, 26);
             Controls.Add(t);
@@ -183,8 +210,10 @@ namespace SnipRelay
             l.Text = label;
             l.Bounds = new Rectangle(16, y + 3, 128, 22);
             l.TextAlign = ContentAlignment.MiddleRight;
+            l.ForeColor = Theme.SubText;
             Controls.Add(l);
             ComboBox c = new ComboBox();
+            Theme.StyleInput(c);
             c.DropDownStyle = ComboBoxStyle.DropDownList;
             c.Items.AddRange(items);
             int idx = Array.IndexOf(items, value);
@@ -215,6 +244,10 @@ namespace SnipRelay
             c.Set("ai_base_url", aiBase.Text);
             c.Set("ai_model", aiModel.Text);
             c.Set("ai_api_key", aiKey.Text);
+            c.Set("theme", themeMode.SelectedItem.ToString());
+            c.Set("translate_mode", translateMode.SelectedItem.ToString());
+            c.Set("ocr_preload", ocrPreload.Checked ? "1" : "0");
+            c.Set("ocr_parallel", ocrParallel.Checked ? "1" : "0");
             c.Set("autostart", autostart.Checked ? "1" : "0");
             c.Set("first_run_done", "1");
             return c;

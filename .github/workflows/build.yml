@@ -28,7 +28,7 @@ jobs:
             "/reference:System.Windows.Forms.dll",
             "/reference:System.Web.Extensions.dll"
           )
-          $sources = @("Program.cs", "Services.cs", "SettingsForm.cs", "AssemblyInfo.cs")
+          $sources = @("Program.cs", "Services.cs", "SettingsForm.cs", "Theme.cs", "AssemblyInfo.cs")
           $winrtDll = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.WindowsRuntime.dll"
           $compiled = $false
           # ShareX route: compile-time Windows.Media.Ocr via the
@@ -144,6 +144,18 @@ jobs:
             exit 1
           }
           Write-Host "OCR self-test PASSED"
+          # TSV word-box self-test (select-on-image + in-place translate need boxes)
+          $tsv = & portable/tesseract/tesseract.exe ocr-test.png stdout -l eng --oem 1 --psm 6 tsv --tessdata-dir portable/tesseract/tessdata
+          $wordRows = $tsv | Select-String -Pattern "^5\t"
+          Write-Host "TSV word rows: $($wordRows.Count)"
+          if ($wordRows.Count -lt 3) { Write-Error "TSV self-test FAILED"; exit 1 }
+          if (-not ($tsv -match "SnipRelay")) { Write-Error "TSV missing word text"; exit 1 }
+          Write-Host "TSV self-test PASSED"
+          # Pure-logic self-test inside the exe (filter/postprocess/TSV/render)
+          $proc = Start-Process -FilePath .\sniprelay.exe -ArgumentList "--selftest" -Wait -PassThru
+          if (Test-Path selftest-result.txt) { Get-Content selftest-result.txt }
+          if ($proc.ExitCode -ne 0) { Write-Error "exe self-test FAILED ($($proc.ExitCode))"; exit 1 }
+          Write-Host "exe logic self-test PASSED"
 
       - name: Package portable zip
         shell: pwsh

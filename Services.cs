@@ -102,6 +102,14 @@ namespace SnipRelay
             new string[] { "ai_base_url", "https://api.openai.com/v1" },
             new string[] { "ai_model", "gpt-4o-mini" },
             new string[] { "ai_api_key", "" },
+            new string[] { "# Theme: auto (follow Windows) | dark | light", null },
+            new string[] { "theme", "auto" },
+            new string[] { "# Pre-run OCR in background right after capture (1=yes)", null },
+            new string[] { "ocr_preload", "1" },
+            new string[] { "# Race Tesseract vs Windows OCR, first result wins (1=yes)", null },
+            new string[] { "ocr_parallel", "1" },
+            new string[] { "# Translation display: text (only translation) | inplace (replace on image)", null },
+            new string[] { "translate_mode", "inplace" },
             new string[] { "autostart", "0" },
             new string[] { "first_run_done", "0" },
         };
@@ -216,6 +224,39 @@ namespace SnipRelay
     // ---------- image helpers ----------
     static class ImgUtil
     {
+        // Fast OCR preprocess: grayscale + slight contrast, upscale only
+        // small captures (big ones are already readable and slow to scale).
+        // Returns the prepared bitmap; scale = prepared/original ratio so
+        // word boxes can be mapped back to original coordinates.
+        public static Bitmap PrepareForOcr(Bitmap img, out double scale)
+        {
+            int longest = Math.Max(img.Width, img.Height);
+            scale = longest < 700 ? 2.0 : longest < 1300 ? 1.5 : 1.0;
+            int w = (int)(img.Width * scale), h = (int)(img.Height * scale);
+            Bitmap prep = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(prep))
+            {
+                g.InterpolationMode = InterpolationMode.Bilinear;
+                g.Clear(Color.White);
+                // grayscale + contrast 1.15 via color matrix (GPU-less but fast)
+                ColorMatrix cm = new ColorMatrix(new float[][]
+                {
+                    new float[] { 0.35f, 0.35f, 0.35f, 0, 0 },
+                    new float[] { 0.59f, 0.59f, 0.59f, 0, 0 },
+                    new float[] { 0.13f, 0.13f, 0.13f, 0, 0 },
+                    new float[] { 0, 0, 0, 1, 0 },
+                    new float[] { -0.07f, -0.07f, -0.07f, 0, 1 },
+                });
+                using (ImageAttributes ia = new ImageAttributes())
+                {
+                    ia.SetColorMatrix(cm);
+                    g.DrawImage(img, new Rectangle(0, 0, w, h), 0, 0,
+                                img.Width, img.Height, GraphicsUnit.Pixel, ia);
+                }
+            }
+            return prep;
+        }
+
         // OCR engines read small text poorly; upscale so the long side is >= ~1400px (max 3x).
         public static Bitmap UpscaleForOcr(Bitmap img)
         {
@@ -255,7 +296,29 @@ namespace SnipRelay
         }
     }
 
-    class OcrResult { public string Text; public string Engine; }
+    class OcrWord
+    {
+        public string Text;
+        public Rectangle Box;      // in original-image coordinates
+        public double Conf;        // 0-100, -1 unknown
+        public int LineId;
+    }
+    class OcrLine
+    {
+        public string Text;
+        public Rectangle Box;
+        public double Conf;
+        public List<OcrWord> Words = new List<OcrWord>();
+    }
+    class OcrResult
+    {
+        public string Text;
+        public string Engine;
+        public long ElapsedMs;
+        public List<OcrWord> Words = new List<OcrWord>();
+        public List<OcrLine> Lines = new List<OcrLine>();
+        public bool HasBoxes { get { return Words.Count > 0; } }
+    }
     class TranslateResult { public string Text; public string Provider; }
 
     // ---------- OCR: Tesseract (bundled) -> Windows built-in -> ocr.space -> AI vision ----------
@@ -263,27 +326,48 @@ namespace SnipRelay
     {
         public static OcrResult Recognize(Bitmap img, Config cfg)
         {
+            Stopwatch sw = Stopwatch.StartNew();
             string orderText = cfg.Get("ocr_order", "tesseract,windows,ocrspace,ai");
-            // Migrate the v0.2 default so existing ini files get the bundled
-            // offline engine first (explicit custom orders are untouched).
             if (orderText.Trim().ToLowerInvariant() == "windows,ocrspace,ai")
                 orderText = "tesseract,windows,ocrspace,ai";
-            string[] order = orderText.Split(',');
-            List<string> errors = new List<string>();
-            foreach (string raw in order)
+            List<string> order = new List<string>();
+            foreach (string raw in orderText.Split(','))
             {
-                string engine = raw.Trim().ToLowerInvariant();
-                if (engine.Length == 0) continue;
+                string e = raw.Trim().ToLowerInvariant();
+                if (e.Length > 0 && !order.Contains(e)) order.Add(e);
+            }
+            List<string> errors = new List<string>();
+
+            // Race the two local engines: first non-empty result wins, the
+            // loser keeps running briefly in background and is discarded.
+            // This hides Tesseract's process-start + model-load latency
+            // whenever Windows OCR answers first (and vice versa).
+            bool parallel = cfg.GetBool("ocr_parallel", true);
+            List<string> racers = new List<string>();
+            if (parallel)
+                foreach (string e in order)
+                    if (e == "tesseract" || e == "windows") racers.Add(e);
+            if (racers.Count >= 2)
+            {
+                OcrResult winner = RaceLocal(img, cfg, racers, errors);
+                if (winner != null)
+                {
+                    winner.ElapsedMs = sw.ElapsedMilliseconds;
+                    return winner;
+                }
+                foreach (string e in racers) order.Remove(e);
+            }
+
+            foreach (string engine in order)
+            {
                 try
                 {
-                    string text;
-                    if (engine == "tesseract") text = TesseractOcr(img, cfg);
-                    else if (engine == "windows") text = WindowsOcr(img, cfg);
-                    else if (engine == "ocrspace") text = OcrSpace(img, cfg);
-                    else if (engine == "ai") text = AiOcr(img, cfg);
-                    else continue;
-                    if (!string.IsNullOrWhiteSpace(text))
-                        return new OcrResult { Text = text.Trim(), Engine = EngineName(engine) };
+                    OcrResult r = RunEngine(engine, img, cfg);
+                    if (r != null && !string.IsNullOrWhiteSpace(r.Text))
+                    {
+                        r.ElapsedMs = sw.ElapsedMilliseconds;
+                        return r;
+                    }
                     errors.Add(EngineName(engine) + ": 未识别到文字 (no text found)");
                 }
                 catch (Exception ex)
@@ -299,6 +383,122 @@ namespace SnipRelay
                                 "（设置→时间和语言→语言和区域→添加语言，勾选“光学字符识别”）；" +
                                 "ocr.space 可在 https://ocr.space/ocrapi/freekey 免费申请自己的 key 填到设置里；" +
                                 "也可以在设置里填 AI key 用视觉模型识别。");
+        }
+
+        static OcrResult RaceLocal(Bitmap img, Config cfg, List<string> racers,
+                                   List<string> errors)
+        {
+            OcrResult[] results = new OcrResult[racers.Count];
+            string[] errs = new string[racers.Count];
+            using (ManualResetEvent done = new ManualResetEvent(false))
+            {
+                int finished = 0;
+                for (int i = 0; i < racers.Count; i++)
+                {
+                    int idx = i;
+                    Thread t = new Thread(delegate()
+                    {
+                        try
+                        {
+                            using (Bitmap copy = (Bitmap)img.Clone())
+                                results[idx] = RunEngine(racers[idx], copy, cfg);
+                        }
+                        catch (Exception ex) { errs[idx] = ex.Message; }
+                        if (results[idx] != null &&
+                            !string.IsNullOrWhiteSpace(results[idx].Text))
+                            done.Set();
+                        if (Interlocked.Increment(ref finished) == racers.Count)
+                            done.Set();
+                    });
+                    t.IsBackground = true;
+                    t.Start();
+                }
+                done.WaitOne(45000);
+            }
+            // Prefer the result with word boxes (enables select-on-image)
+            // when both finished; otherwise take whichever succeeded.
+            OcrResult best = null;
+            for (int i = 0; i < racers.Count; i++)
+            {
+                if (results[i] != null && !string.IsNullOrWhiteSpace(results[i].Text))
+                {
+                    if (best == null || (results[i].HasBoxes && !best.HasBoxes))
+                        best = results[i];
+                }
+                else if (errs[i] != null)
+                    errors.Add(EngineName(racers[i]) + ": " + errs[i]);
+                else
+                    errors.Add(EngineName(racers[i]) + ": 未识别到文字 (no text found)");
+            }
+            return best;
+        }
+
+        static OcrResult RunEngine(string engine, Bitmap img, Config cfg)
+        {
+            if (engine == "tesseract") return TesseractOcr(img, cfg);
+            string text;
+            if (engine == "windows") text = WindowsOcr(img, cfg);
+            else if (engine == "ocrspace") text = OcrSpace(img, cfg);
+            else if (engine == "ai") text = AiOcr(img, cfg);
+            else return null;
+            text = PostProcess(text);
+            OcrResult r = new OcrResult { Text = text, Engine = EngineName(engine) };
+            foreach (string line in text.Replace("\r\n", "\n").Split('\n'))
+                if (line.Trim().Length > 0)
+                    r.Lines.Add(new OcrLine { Text = line.Trim(), Conf = -1 });
+            return r;
+        }
+
+        // Cleanup: merge spaces Tesseract inserts between CJK characters,
+        // collapse runs of spaces, drop empty lines.
+        public static string PostProcess(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            StringBuilder sb = new StringBuilder();
+            foreach (string rawLine in text.Replace("\r\n", "\n").Split('\n'))
+            {
+                string line = rawLine.Trim();
+                if (line.Length == 0) continue;
+                StringBuilder lb = new StringBuilder();
+                for (int i = 0; i < line.Length; i++)
+                {
+                    char c = line[i];
+                    if (c == ' ' && lb.Length > 0 && i + 1 < line.Length &&
+                        IsCjk(lb[lb.Length - 1]) && IsCjk(line[i + 1]))
+                        continue;
+                    if (c == ' ' && lb.Length > 0 && lb[lb.Length - 1] == ' ')
+                        continue;
+                    lb.Append(c);
+                }
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(lb.ToString().Trim());
+            }
+            return sb.ToString();
+        }
+
+        public static bool IsCjk(char c)
+        {
+            return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) ||
+                   (c >= 0x3040 && c <= 0x30FF) || (c >= 0xAC00 && c <= 0xD7AF);
+        }
+
+        // A line is worth translating only if it carries real words:
+        // pure digits/symbols (icons, page numbers, separators), one-char
+        // noise and very-low-confidence OCR are skipped, never sent out.
+        public static bool IsTranslatable(OcrLine line)
+        {
+            if (line == null || string.IsNullOrWhiteSpace(line.Text)) return false;
+            if (line.Conf >= 0 && line.Conf < 30) return false;
+            int letters = 0, cjk = 0;
+            foreach (char c in line.Text)
+            {
+                if (IsCjk(c)) cjk++;
+                else if (char.IsLetter(c)) letters++;
+            }
+            if (cjk >= 2) return true;
+            if (letters >= 2) return true;
+            if (cjk == 1 && letters >= 1) return true;
+            return false;
         }
 
         static string EngineName(string e)
@@ -338,7 +538,7 @@ namespace SnipRelay
             return null;
         }
 
-        static string TesseractOcr(Bitmap img, Config cfg)
+        static OcrResult TesseractOcr(Bitmap img, Config cfg)
         {
             string exe = FindTesseract(cfg);
             if (exe == null)
@@ -353,9 +553,13 @@ namespace SnipRelay
                 "sniprelay-ocr-" + Guid.NewGuid().ToString("N") + ".png");
             try
             {
-                using (Bitmap big = ImgUtil.UpscaleForOcr(img))
-                    big.Save(tmp, ImageFormat.Png);
-                string args = "\"" + tmp + "\" stdout -l " + lang + " --psm 6";
+                double scale;
+                using (Bitmap prep = ImgUtil.PrepareForOcr(img, out scale))
+                    prep.Save(tmp, ImageFormat.Png);
+                // tsv output carries word-level boxes + confidence for
+                // select-on-image; --oem 1 = LSTM only (fastest accurate).
+                string args = "\"" + tmp + "\" stdout -l " + lang +
+                              " --oem 1 --psm 6 tsv";
                 if (Directory.Exists(tessdata))
                     args += " --tessdata-dir \"" + tessdata + "\"";
                 ProcessStartInfo psi = new ProcessStartInfo(exe, args);
@@ -365,25 +569,105 @@ namespace SnipRelay
                 psi.RedirectStandardError = true;
                 psi.StandardOutputEncoding = Encoding.UTF8;
                 psi.StandardErrorEncoding = Encoding.UTF8;
+                string stdout, stderr;
                 using (Process proc = Process.Start(psi))
                 {
-                    string stdout = proc.StandardOutput.ReadToEnd();
-                    string stderr = proc.StandardError.ReadToEnd();
+                    // Read both streams concurrently to avoid pipe deadlock.
+                    string errBuf = "";
+                    Thread errThread = new Thread(delegate()
+                    {
+                        try { errBuf = proc.StandardError.ReadToEnd(); } catch { }
+                    });
+                    errThread.IsBackground = true;
+                    errThread.Start();
+                    stdout = proc.StandardOutput.ReadToEnd();
                     if (!proc.WaitForExit(60000))
                     {
                         try { proc.Kill(); } catch { }
                         throw new Exception("Tesseract 超时 (60s)");
                     }
+                    errThread.Join(2000);
+                    stderr = errBuf;
                     if (proc.ExitCode != 0)
                         throw new Exception("Tesseract 退出码 " + proc.ExitCode + ": " +
                             (stderr.Length > 300 ? stderr.Substring(0, 300) : stderr));
-                    return stdout;
                 }
+                return ParseTsv(stdout, scale);
             }
             finally
             {
                 try { File.Delete(tmp); } catch { }
             }
+        }
+
+        // Parse tesseract TSV: level 5 rows are words with box + confidence.
+        // Boxes are mapped back to original-image coordinates via scale.
+        public static OcrResult ParseTsv(string tsv, double scale)
+        {
+            OcrResult r = new OcrResult { Engine = EngineName("tesseract") };
+            Dictionary<string, OcrLine> lineMap = new Dictionary<string, OcrLine>();
+            List<OcrLine> ordered = new List<OcrLine>();
+            string[] rows = tsv.Replace("\r\n", "\n").Split('\n');
+            for (int i = 1; i < rows.Length; i++)
+            {
+                string[] c = rows[i].Split('\t');
+                if (c.Length < 12) continue;
+                int level;
+                if (!int.TryParse(c[0], out level) || level != 5) continue;
+                string text = c[11].Trim();
+                if (text.Length == 0) continue;
+                double conf;
+                double.TryParse(c[10],
+                    System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out conf);
+                if (conf >= 0 && conf < 25) continue; // drop junk words
+                int left, top, width, height;
+                if (!int.TryParse(c[6], out left) || !int.TryParse(c[7], out top) ||
+                    !int.TryParse(c[8], out width) || !int.TryParse(c[9], out height))
+                    continue;
+                Rectangle box = new Rectangle(
+                    (int)Math.Round(left / scale), (int)Math.Round(top / scale),
+                    Math.Max(1, (int)Math.Round(width / scale)),
+                    Math.Max(1, (int)Math.Round(height / scale)));
+                string lineKey = c[2] + "/" + c[3] + "/" + c[4];
+                OcrLine line;
+                if (!lineMap.TryGetValue(lineKey, out line))
+                {
+                    line = new OcrLine { Conf = 0 };
+                    lineMap[lineKey] = line;
+                    ordered.Add(line);
+                }
+                OcrWord w = new OcrWord
+                {
+                    Text = text, Box = box, Conf = conf, LineId = ordered.IndexOf(line)
+                };
+                line.Words.Add(w);
+                r.Words.Add(w);
+            }
+            StringBuilder sb = new StringBuilder();
+            foreach (OcrLine line in ordered)
+            {
+                if (line.Words.Count == 0) continue;
+                StringBuilder lt = new StringBuilder();
+                Rectangle union = line.Words[0].Box;
+                double confSum = 0;
+                foreach (OcrWord w in line.Words)
+                {
+                    if (lt.Length > 0) lt.Append(' ');
+                    lt.Append(w.Text);
+                    union = Rectangle.Union(union, w.Box);
+                    confSum += Math.Max(0, w.Conf);
+                }
+                line.Text = PostProcess(lt.ToString());
+                line.Box = union;
+                line.Conf = confSum / line.Words.Count;
+                if (line.Text.Length == 0) continue;
+                r.Lines.Add(line);
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(line.Text);
+            }
+            r.Text = sb.ToString();
+            return r;
         }
 
         // ---- level 2: Windows.Media.Ocr (compiled WinRT when SDK present, reflection otherwise) ----
@@ -689,6 +973,130 @@ namespace SnipRelay
             throw new Exception("所有翻译服务都失败了 / All translation providers failed:\n\n• " +
                                 string.Join("\n• ", errors.ToArray()) +
                                 "\n\n提示：免费端点可能被限流，稍后再试；或在设置里填自己的 AI key。");
+        }
+
+        // Translate OCR lines, keeping 1:1 alignment for in-place rendering.
+        // Non-text lines (icons/symbols/digits/low confidence) are skipped
+        // and returned as null; translatable lines go in ONE batched request
+        // separated by a marker, falling back to per-line if counts mismatch.
+        public static string[] TranslateLines(List<OcrLine> lines, Config cfg,
+                                              out string provider)
+        {
+            string[] result = new string[lines.Count];
+            List<int> idx = new List<int>();
+            List<string> texts = new List<string>();
+            for (int i = 0; i < lines.Count; i++)
+                if (OcrService.IsTranslatable(lines[i]))
+                {
+                    idx.Add(i);
+                    texts.Add(lines[i].Text);
+                }
+            provider = "-";
+            if (texts.Count == 0) return result;
+            const string SEP = "\n@@@\n";
+            try
+            {
+                TranslateResult batch = Translate(string.Join(SEP, texts.ToArray()), cfg);
+                provider = batch.Provider;
+                string[] parts = batch.Text.Replace("\r\n", "\n")
+                    .Split(new string[] { "@@@" }, StringSplitOptions.None);
+                if (parts.Length == texts.Count)
+                {
+                    for (int i = 0; i < idx.Count; i++)
+                        result[idx[i]] = parts[i].Trim();
+                    return result;
+                }
+            }
+            catch { /* fall through to per-line */ }
+            for (int i = 0; i < idx.Count; i++)
+            {
+                TranslateResult one = Translate(texts[i], cfg);
+                provider = one.Provider;
+                result[idx[i]] = one.Text;
+            }
+            return result;
+        }
+
+        // Render translations over the original image at each line's box:
+        // sample the background around the box, paint over the source text,
+        // draw the translation fitted to the box. Returns a NEW bitmap.
+        public static Bitmap RenderInPlace(Bitmap img, List<OcrLine> lines,
+                                           string[] translations)
+        {
+            Bitmap outImg = (Bitmap)img.Clone();
+            using (Graphics g = Graphics.FromImage(outImg))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint =
+                    System.Drawing.Text.TextRenderingHint.AntiAlias;
+                for (int i = 0; i < lines.Count; i++)
+                {
+                    string t = i < translations.Length ? translations[i] : null;
+                    if (string.IsNullOrWhiteSpace(t)) continue;
+                    Rectangle box = lines[i].Box;
+                    if (box.Width < 4 || box.Height < 4) continue;
+                    box = Rectangle.Intersect(box,
+                        new Rectangle(0, 0, outImg.Width, outImg.Height));
+                    if (box.Width < 4 || box.Height < 4) continue;
+                    Color bg = SampleBackground(img, box);
+                    Rectangle pad = Rectangle.Inflate(box, 2, 1);
+                    pad = Rectangle.Intersect(pad,
+                        new Rectangle(0, 0, outImg.Width, outImg.Height));
+                    using (SolidBrush b = new SolidBrush(bg))
+                        g.FillRectangle(b, pad);
+                    double lum = 0.299 * bg.R + 0.587 * bg.G + 0.114 * bg.B;
+                    Color fg = lum > 140 ? Color.FromArgb(20, 22, 28) : Color.White;
+                    // Fit font: start at line height, shrink until it fits.
+                    float size = Math.Max(8f, box.Height * 0.92f);
+                    Font font = null;
+                    while (size > 7f)
+                    {
+                        if (font != null) font.Dispose();
+                        font = new Font("Microsoft YaHei UI", size,
+                                        FontStyle.Regular, GraphicsUnit.Pixel);
+                        SizeF measured = g.MeasureString(t, font);
+                        if (measured.Width <= box.Width + 6) break;
+                        size *= 0.9f;
+                    }
+                    using (font)
+                    using (SolidBrush fb = new SolidBrush(fg))
+                    using (StringFormat sf = new StringFormat())
+                    {
+                        sf.LineAlignment = StringAlignment.Center;
+                        sf.FormatFlags = StringFormatFlags.NoWrap;
+                        sf.Trimming = StringTrimming.EllipsisCharacter;
+                        g.DrawString(t, font, fb,
+                            new RectangleF(box.X, box.Y, box.Width + 6, box.Height), sf);
+                    }
+                }
+            }
+            return outImg;
+        }
+
+        static Color SampleBackground(Bitmap img, Rectangle box)
+        {
+            // Average pixels just outside the four corners/edges of the box.
+            long r = 0, g = 0, b = 0;
+            int n = 0;
+            int[][] pts = new int[][]
+            {
+                new int[] { box.Left - 3, box.Top - 3 },
+                new int[] { box.Right + 3, box.Top - 3 },
+                new int[] { box.Left - 3, box.Bottom + 3 },
+                new int[] { box.Right + 3, box.Bottom + 3 },
+                new int[] { box.Left + box.Width / 2, box.Top - 3 },
+                new int[] { box.Left + box.Width / 2, box.Bottom + 3 },
+                new int[] { box.Left - 3, box.Top + box.Height / 2 },
+                new int[] { box.Right + 3, box.Top + box.Height / 2 },
+            };
+            foreach (int[] pt in pts)
+            {
+                int x = Math.Max(0, Math.Min(img.Width - 1, pt[0]));
+                int y = Math.Max(0, Math.Min(img.Height - 1, pt[1]));
+                Color c = img.GetPixel(x, y);
+                r += c.R; g += c.G; b += c.B; n++;
+            }
+            return Color.FromArgb((int)(r / n), (int)(g / n), (int)(b / n));
         }
 
         static string ProviderName(string p)

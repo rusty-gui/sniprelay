@@ -12,11 +12,16 @@ namespace SnipRelay
 {
     static class Program
     {
-        public const string Version = "0.2.0";
+        public const string Version = "0.4.0";
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            if (args.Length > 0 && args[0] == "--selftest")
+            {
+                Environment.Exit(SelfTest.Run());
+                return;
+            }
             bool created;
             using (Mutex m = new Mutex(true, "SnipRelaySingleInstance", out created))
             {
@@ -108,6 +113,7 @@ namespace SnipRelay
         public TrayApp()
         {
             Instance = this;
+            Theme.Init(Cfg);
             win = new HotkeyWindow();
             win.Pressed += delegate(int id)
             {
@@ -117,6 +123,7 @@ namespace SnipRelay
             string hotkeyError = RegisterHotkeys();
 
             ContextMenuStrip menu = new ContextMenuStrip();
+            Theme.StyleMenu(menu);
             menu.Items.Add("区域截图 Region capture", null, delegate { CaptureRegion(); });
             menu.Items.Add("全屏截图 Full screen", null, delegate { CaptureFull(); });
             menu.Items.Add(new ToolStripSeparator());
@@ -196,6 +203,7 @@ namespace SnipRelay
                 if (f.ShowDialog() == DialogResult.OK)
                 {
                     Cfg = Config.Load();
+                    Theme.Init(Cfg);
                     string err = RegisterHotkeys();
                     SetAutoStart(Cfg.GetBool("autostart", false));
                     if (autostartItem != null) autostartItem.Checked = IsAutoStart();
@@ -361,7 +369,7 @@ namespace SnipRelay
         }
     }
 
-    // ---------- shared async runner with busy state ----------
+    // ---------- busy indicator ----------
     static class BusyRunner
     {
         public static void Run(Form owner, string busyText, Func<string[]> work,
@@ -370,15 +378,17 @@ namespace SnipRelay
             Form busy = new Form();
             busy.Text = "SnipRelay";
             busy.Icon = Program.AppIcon;
+            Theme.Apply(busy);
             busy.FormBorderStyle = FormBorderStyle.FixedDialog;
             busy.ControlBox = false;
             busy.TopMost = true;
             busy.StartPosition = FormStartPosition.CenterScreen;
-            busy.ClientSize = new Size(340, 80);
+            busy.ClientSize = new Size(340, 76);
             Label label = new Label();
             label.Text = busyText;
-            label.Font = new Font("Microsoft YaHei UI", 10);
-            label.Bounds = new Rectangle(16, 26, 308, 30);
+            label.Font = Theme.UiCjk(10);
+            label.ForeColor = Theme.Text;
+            label.Bounds = new Rectangle(16, 24, 308, 30);
             label.TextAlign = ContentAlignment.MiddleCenter;
             busy.Controls.Add(label);
             busy.Show(owner);
@@ -407,114 +417,445 @@ namespace SnipRelay
         }
     }
 
+    // ---------- image canvas with Live-Text style word selection ----------
+    // Shows the capture; once OCR words are set, drag to select words
+    // (highlighted), Ctrl+A select all, Ctrl+C / right-click copy text.
+    class ImageCanvas : Control
+    {
+        public Bitmap Image;
+        public List<OcrWord> Words;
+        public bool SelectMode;
+        HashSet<int> selected = new HashSet<int>();
+        Point dragStart;
+        bool dragging;
+        Rectangle dragRect;
+        public event Action SelectionChanged;
+
+        public ImageCanvas()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = Color.FromArgb(20, 22, 28);
+            TabStop = true;
+        }
+
+        // Letterboxed destination rect + scale for image -> control mapping.
+        public RectangleF DestRect
+        {
+            get
+            {
+                if (Image == null) return ClientRectangle;
+                double s = Math.Min(Width / (double)Image.Width,
+                                    Height / (double)Image.Height);
+                float w = (float)(Image.Width * s), h = (float)(Image.Height * s);
+                return new RectangleF((Width - w) / 2, (Height - h) / 2, w, h);
+            }
+        }
+        double Scale
+        {
+            get { return Image == null ? 1 : DestRect.Width / Image.Width; }
+        }
+        Rectangle WordRect(OcrWord w)
+        {
+            RectangleF d = DestRect;
+            double s = Scale;
+            return new Rectangle(
+                (int)(d.X + w.Box.X * s), (int)(d.Y + w.Box.Y * s),
+                Math.Max(2, (int)(w.Box.Width * s)),
+                Math.Max(2, (int)(w.Box.Height * s)));
+        }
+
+        public string SelectedText
+        {
+            get
+            {
+                if (Words == null || selected.Count == 0) return "";
+                List<int> idx = new List<int>(selected);
+                idx.Sort();
+                System.Text.StringBuilder sb = new System.Text.StringBuilder();
+                int lastLine = -1;
+                foreach (int i in idx)
+                {
+                    if (lastLine >= 0)
+                        sb.Append(Words[i].LineId != lastLine ? "\n" : " ");
+                    sb.Append(Words[i].Text);
+                    lastLine = Words[i].LineId;
+                }
+                return OcrService.PostProcess(sb.ToString());
+            }
+        }
+        public int SelectedCount { get { return selected.Count; } }
+
+        public void SelectAllWords()
+        {
+            selected.Clear();
+            if (Words != null)
+                for (int i = 0; i < Words.Count; i++) selected.Add(i);
+            Invalidate();
+            if (SelectionChanged != null) SelectionChanged();
+        }
+        public void ClearSelection()
+        {
+            selected.Clear();
+            Invalidate();
+            if (SelectionChanged != null) SelectionChanged();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            Focus();
+            if (!SelectMode || Words == null) return;
+            if (e.Button == MouseButtons.Left)
+            {
+                dragging = true;
+                dragStart = e.Location;
+                dragRect = new Rectangle(e.Location, Size.Empty);
+                if ((ModifierKeys & Keys.Control) == 0) selected.Clear();
+            }
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (!dragging) return;
+            dragRect = new Rectangle(
+                Math.Min(dragStart.X, e.X), Math.Min(dragStart.Y, e.Y),
+                Math.Abs(e.X - dragStart.X), Math.Abs(e.Y - dragStart.Y));
+            for (int i = 0; i < Words.Count; i++)
+                if (dragRect.IntersectsWith(WordRect(Words[i]))) selected.Add(i);
+            Invalidate();
+            if (SelectionChanged != null) SelectionChanged();
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (!dragging) return;
+            dragging = false;
+            // Plain click (no drag): toggle the word under cursor.
+            if (dragRect.Width < 3 && dragRect.Height < 3 && Words != null)
+            {
+                for (int i = 0; i < Words.Count; i++)
+                    if (WordRect(Words[i]).Contains(e.Location))
+                    {
+                        if (selected.Contains(i)) selected.Remove(i);
+                        else selected.Add(i);
+                        break;
+                    }
+            }
+            dragRect = Rectangle.Empty;
+            Invalidate();
+            if (SelectionChanged != null) SelectionChanged();
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.Control && e.KeyCode == Keys.A) { SelectAllWords(); e.Handled = true; }
+            else if (e.Control && e.KeyCode == Keys.C)
+            {
+                string t = SelectedText;
+                if (t.Length > 0) Clipboard.SetText(t);
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            if (Image == null) return;
+            RectangleF d = DestRect;
+            g.DrawImage(Image, d);
+            if (SelectMode && Words != null)
+            {
+                using (SolidBrush hl = new SolidBrush(Color.FromArgb(110, Theme.SelBg)))
+                using (Pen pen = new Pen(Color.FromArgb(160, Theme.SelBg), 1))
+                {
+                    for (int i = 0; i < Words.Count; i++)
+                    {
+                        Rectangle r = WordRect(Words[i]);
+                        if (selected.Contains(i)) g.FillRectangle(hl, r);
+                        else g.DrawRectangle(pen, r);
+                    }
+                }
+                if (dragging && dragRect.Width > 2)
+                    using (Pen p = new Pen(Theme.SelBg, 1))
+                        g.DrawRectangle(p, dragRect);
+            }
+        }
+    }
+
     // ---------- post-capture toolbar ----------
     class ToolbarForm : Form
     {
-        Bitmap img;
-        PictureBox preview;
+        Bitmap img;              // original capture (owned)
+        Bitmap translatedImg;    // in-place translated render (owned, nullable)
+        bool showingTranslated;
+        ImageCanvas canvas;
+        Label status;
+        UiButton ocrBtn, translateBtn, toggleBtn;
         ToolTip tips = new ToolTip();
+        volatile OcrResult ocrCache;
+        volatile string ocrError;
+        volatile bool ocrRunning;
 
         public ToolbarForm(Bitmap img)
         {
             this.img = img;
             Text = "SnipRelay 截图 " + img.Width + "x" + img.Height;
             Icon = Program.AppIcon;
-            Font = new Font("Microsoft YaHei UI", 9);
+            Theme.Apply(this);
             FormBorderStyle = FormBorderStyle.FixedToolWindow;
             TopMost = true;
             StartPosition = FormStartPosition.CenterScreen;
-            int pw = Math.Min(img.Width, 760);
-            int ph = (int)(img.Height * (pw / (double)img.Width));
-            ph = Math.Max(60, Math.Min(ph, 480));
-            preview = new PictureBox();
-            preview.Bounds = new Rectangle(8, 8, pw, ph);
-            preview.SizeMode = PictureBoxSizeMode.Zoom;
-            preview.Image = img;
-            preview.BackColor = Color.FromArgb(32, 32, 40);
-            Controls.Add(preview);
+            KeyPreview = true;
 
-            // label, action, tooltip
+            int pw = Math.Min(img.Width, 820);
+            int ph = (int)(img.Height * (pw / (double)img.Width));
+            ph = Math.Max(80, Math.Min(ph, 520));
+            int contentW = Math.Max(pw, 680);
+
+            canvas = new ImageCanvas();
+            canvas.Image = img;
+            canvas.Bounds = new Rectangle(12, 12, contentW - 24, ph);
+            canvas.SelectionChanged += delegate { UpdateStatus(); };
+            Controls.Add(canvas);
+
+            status = new Label();
+            status.Bounds = new Rectangle(12, ph + 18, contentW - 24, 20);
+            status.ForeColor = Theme.SubText;
+            status.Font = Theme.UiCjk(8.5f);
+            status.Text = "截图完成。可保存 / 复制 / 钉住 / OCR 选字 / 翻译。";
+            Controls.Add(status);
+
+            // glyph (Segoe MDL2), label, action, tooltip
             string[][] buttons = new string[][]
             {
-                new string[] { "💾 保存", "Save", "保存到设置里的目录（未设置则弹出另存为）" },
-                new string[] { "📋 复制", "Copy", "复制图片到剪贴板" },
-                new string[] { "📌 钉住", "Pin", "钉在屏幕最前面：拖动移动，滚轮缩放，双击关闭" },
-                new string[] { "🔤 OCR", "OCR", "识别图片里的文字（Tesseract 离线 → Windows OCR → ocr.space → AI）" },
-                new string[] { "🌐 翻译", "Translate", "先 OCR 再翻译（Google 免费端点 → MyMemory → AI）" },
-                new string[] { "✕ 关闭", "Close", "关闭并丢弃这张截图" },
+                new string[] { "\uE74E", "保存", "Save", "保存图片（目录/格式在设置里）" },
+                new string[] { "\uE8C8", "复制", "Copy", "复制当前显示的图片到剪贴板" },
+                new string[] { "\uE718", "钉住", "Pin", "悬浮置顶：拖动移动，滚轮缩放，双击关闭" },
+                new string[] { "\uE8D2", "OCR选字", "OCR", "在截图上拖选文字，Ctrl+A 全选，Ctrl+C 复制" },
+                new string[] { "\uE774", "翻译", "Translate", "只翻译文字行；可原位替换或只看译文" },
+                new string[] { "\uE7C3", "原文/译文", "Toggle", "切换显示原文截图与原位译文图" },
+                new string[] { "\uE711", "关闭", "Close", "关闭并丢弃" },
             };
-            int x = 8;
+            int bw = (contentW - 24 - 6 * 8) / 7;
+            int x = 12;
             foreach (string[] b in buttons)
             {
-                Button btn = new Button();
-                btn.Text = b[0];
-                btn.Bounds = new Rectangle(x, ph + 14, 104, 34);
-                btn.FlatStyle = FlatStyle.System;
-                string act = b[1];
+                UiButton btn = new UiButton();
+                btn.Glyph = b[0];
+                btn.Text = b[1];
+                btn.Bounds = new Rectangle(x, ph + 44, bw, 38);
+                string act = b[2];
                 btn.Click += delegate { Do(act); };
-                tips.SetToolTip(btn, b[2]);
+                tips.SetToolTip(btn, b[3]);
                 Controls.Add(btn);
-                x += 110;
+                if (act == "OCR") ocrBtn = btn;
+                if (act == "Translate") translateBtn = btn;
+                if (act == "Toggle") { toggleBtn = btn; btn.Enabled = false; }
+                x += bw + 8;
             }
-            ClientSize = new Size(Math.Max(pw + 16, x + 4), ph + 56);
+            ClientSize = new Size(contentW, ph + 94);
+
+            if (TrayApp.Cfg.GetBool("ocr_preload", true)) PreloadOcr();
+        }
+
+        Bitmap CurrentImage { get { return showingTranslated && translatedImg != null ? translatedImg : img; } }
+
+        void UpdateStatus()
+        {
+            if (canvas.SelectMode && canvas.SelectedCount > 0)
+                status.Text = "已选 " + canvas.SelectedCount + " 个词，Ctrl+C 复制选中文字。";
+        }
+
+        // Background OCR right after capture so OCR/translate feel instant.
+        void PreloadOcr()
+        {
+            if (ocrRunning || ocrCache != null) return;
+            ocrRunning = true;
+            status.Text = "正在后台识别文字…（可先保存/复制/钉住）";
+            Bitmap copy = (Bitmap)img.Clone();
+            Config cfg = TrayApp.Cfg;
+            Thread t = new Thread(delegate()
+            {
+                try { ocrCache = OcrService.Recognize(copy, cfg); }
+                catch (Exception ex) { ocrError = ex.Message; }
+                finally { copy.Dispose(); ocrRunning = false; }
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (IsDisposed) return;
+                        if (ocrCache != null)
+                        {
+                            canvas.Words = ocrCache.Words;
+                            status.Text = "OCR 就绪（" + ocrCache.Engine + "，" +
+                                ocrCache.ElapsedMs + "ms" +
+                                (ocrCache.HasBoxes ? "，点「OCR选字」在图上拖选文字" : "") + "）";
+                        }
+                        else status.Text = "后台 OCR 未成功，点 OCR 可重试看原因。";
+                    });
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        OcrResult EnsureOcr()
+        {
+            if (ocrCache != null) return ocrCache;
+            if (ocrError != null) throw new Exception(ocrError);
+            Bitmap copy = (Bitmap)img.Clone();
+            try
+            {
+                ocrCache = OcrService.Recognize(copy, TrayApp.Cfg);
+                return ocrCache;
+            }
+            finally { copy.Dispose(); }
         }
 
         void Do(string act)
         {
             try
             {
-                if (act == "Save") SaveImage(img);
+                if (act == "Save") SaveImage(CurrentImage);
                 else if (act == "Copy")
                 {
-                    Clipboard.SetImage(img);
-                    Text = "SnipRelay — 已复制到剪贴板 ✓";
+                    Clipboard.SetImage(CurrentImage);
+                    status.Text = "已复制图片到剪贴板 ✓";
                 }
                 else if (act == "Pin")
                 {
                     PinForm pin = new PinForm((Bitmap)img.Clone());
+                    if (translatedImg != null)
+                        pin.SetTranslated((Bitmap)translatedImg.Clone());
+                    if (ocrCache != null) pin.SetOcr(ocrCache);
                     pin.Show();
                     Close();
                 }
-                else if (act == "OCR")
-                {
-                    Bitmap copy = (Bitmap)img.Clone();
-                    Config cfg = TrayApp.Cfg;
-                    BusyRunner.Run(this, "正在识别文字 OCR…",
-                        delegate
-                        {
-                            OcrResult r = OcrService.Recognize(copy, cfg);
-                            return new string[] { r.Engine, r.Text };
-                        },
-                        delegate(string[] r)
-                        {
-                            copy.Dispose();
-                            TextDialog.ShowText("OCR 结果（" + r[0] + "）", r[1]);
-                        });
-                }
-                else if (act == "Translate")
-                {
-                    Bitmap copy = (Bitmap)img.Clone();
-                    Config cfg = TrayApp.Cfg;
-                    BusyRunner.Run(this, "正在 OCR + 翻译…",
-                        delegate
-                        {
-                            OcrResult ocr = OcrService.Recognize(copy, cfg);
-                            TranslateResult tr = TranslateService.Translate(ocr.Text, cfg);
-                            return new string[] { ocr.Engine, tr.Provider, ocr.Text, tr.Text };
-                        },
-                        delegate(string[] r)
-                        {
-                            copy.Dispose();
-                            TextDialog.ShowText("翻译（OCR: " + r[0] + " · 翻译: " + r[1] + "）",
-                                "原文 Original:\n" + r[2] + "\n\n译文 Translated:\n" + r[3], r[3]);
-                        });
-                }
+                else if (act == "OCR") ToggleSelectMode();
+                else if (act == "Translate") ShowTranslateMenu();
+                else if (act == "Toggle") ToggleTranslated();
                 else if (act == "Close") Close();
             }
             catch (Exception ex)
             {
                 MessageBox.Show(ex.Message, "SnipRelay", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
+        }
+
+        void ToggleSelectMode()
+        {
+            if (canvas.SelectMode)
+            {
+                canvas.SelectMode = false;
+                ocrBtn.Toggled = false;
+                canvas.Invalidate();
+                return;
+            }
+            BusyRunner.Run(this, "正在识别文字 OCR…",
+                delegate
+                {
+                    OcrResult r = EnsureOcr();
+                    return new string[] { r.Engine, r.Text, r.ElapsedMs.ToString() };
+                },
+                delegate(string[] r)
+                {
+                    canvas.Words = ocrCache.Words;
+                    if (ocrCache.HasBoxes)
+                    {
+                        canvas.SelectMode = true;
+                        ocrBtn.Toggled = true;
+                        canvas.Focus();
+                        canvas.Invalidate();
+                        status.Text = "在截图上拖选文字（Ctrl+A 全选，Ctrl+C 复制）· " +
+                                      r[0] + " " + r[2] + "ms";
+                    }
+                    else
+                        TextDialog.ShowText("OCR 结果（" + r[0] + "，" + r[2] + "ms）", r[1]);
+                });
+        }
+
+        void ShowTranslateMenu()
+        {
+            ContextMenuStrip menu = new ContextMenuStrip();
+            Theme.StyleMenu(menu);
+            string def = TrayApp.Cfg.Get("translate_mode", "inplace");
+            menu.Items.Add("原位替换译文（译文盖在截图文字上）" +
+                (def == "inplace" ? "  ●" : ""), null, delegate { RunTranslate(true); });
+            menu.Items.Add("只显示译文（文本窗口）" +
+                (def == "text" ? "  ●" : ""), null, delegate { RunTranslate(false); });
+            menu.Show(translateBtn, new Point(0, translateBtn.Height));
+        }
+
+        void RunTranslate(bool inplace)
+        {
+            Config cfg = TrayApp.Cfg;
+            cfg.Set("translate_mode", inplace ? "inplace" : "text");
+            try { cfg.Save(); } catch { }
+            BusyRunner.Run(this, inplace ? "正在 OCR + 原位翻译…" : "正在 OCR + 翻译…",
+                delegate
+                {
+                    OcrResult ocr = EnsureOcr();
+                    string provider;
+                    string[] lineTr = TranslateService.TranslateLines(
+                        ocr.Lines, TrayApp.Cfg, out provider);
+                    System.Text.StringBuilder orig = new System.Text.StringBuilder();
+                    System.Text.StringBuilder tran = new System.Text.StringBuilder();
+                    int skipped = 0;
+                    for (int i = 0; i < ocr.Lines.Count; i++)
+                    {
+                        if (lineTr[i] == null) { skipped++; continue; }
+                        if (orig.Length > 0) { orig.Append('\n'); tran.Append('\n'); }
+                        orig.Append(ocr.Lines[i].Text);
+                        tran.Append(lineTr[i]);
+                    }
+                    if (tran.Length == 0)
+                        throw new Exception("没有可翻译的文字行（纯符号/数字/图标区域已跳过）。" +
+                            "OCR 原文：\n" + ocr.Text);
+                    if (inplace)
+                    {
+                        if (!ocr.HasBoxes)
+                            throw new Exception("当前 OCR 引擎没有文字坐标，无法原位替换；" +
+                                "请用便携 zip 版的 Tesseract，或改用「只显示译文」。");
+                        Bitmap rendered = TranslateService.RenderInPlace(
+                            img, ocr.Lines, lineTr);
+                        // Hand the bitmap over via a field (BusyRunner is string-based).
+                        pendingTranslated = rendered;
+                    }
+                    return new string[] { ocr.Engine, provider, orig.ToString(),
+                                          tran.ToString(), skipped.ToString() };
+                },
+                delegate(string[] r)
+                {
+                    if (inplace && pendingTranslated != null)
+                    {
+                        if (translatedImg != null) translatedImg.Dispose();
+                        translatedImg = pendingTranslated;
+                        pendingTranslated = null;
+                        showingTranslated = true;
+                        canvas.Image = translatedImg;
+                        canvas.SelectMode = false;
+                        ocrBtn.Toggled = false;
+                        toggleBtn.Enabled = true;
+                        toggleBtn.Toggled = true;
+                        canvas.Invalidate();
+                        status.Text = "原位译文已生成（" + r[1] + "，跳过 " + r[4] +
+                            " 行非文字）。点「原文/译文」切换，可保存/复制/钉住。";
+                    }
+                    else
+                        TextDialog.ShowText("译文（OCR: " + r[0] + " · 翻译: " + r[1] +
+                            "，跳过 " + r[4] + " 行非文字）", r[3], r[3]);
+                });
+        }
+        Bitmap pendingTranslated;
+
+        void ToggleTranslated()
+        {
+            if (translatedImg == null) return;
+            showingTranslated = !showingTranslated;
+            canvas.Image = CurrentImage;
+            toggleBtn.Toggled = showingTranslated;
+            canvas.Invalidate();
+            status.Text = showingTranslated ? "显示：原位译文图" : "显示：原文截图";
         }
 
         public static void SaveImage(Bitmap img)
@@ -537,7 +878,6 @@ namespace SnipRelay
             {
                 d.Filter = "PNG 图片|*.png|JPEG 图片|*.jpg";
                 d.FileName = name;
-                if (dir.Length > 0 && Directory.Exists(dir)) d.InitialDirectory = dir;
                 if (d.ShowDialog() == DialogResult.OK)
                     img.Save(d.FileName,
                         d.FileName.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
@@ -548,8 +888,10 @@ namespace SnipRelay
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            preview.Image = null;
+            canvas.Image = null;
             img.Dispose();
+            if (translatedImg != null) translatedImg.Dispose();
+            if (pendingTranslated != null) pendingTranslated.Dispose();
             tips.Dispose();
             base.OnFormClosed(e);
         }
@@ -559,6 +901,10 @@ namespace SnipRelay
     class PinForm : Form
     {
         Bitmap img;
+        Bitmap translatedImg;
+        bool showingTranslated;
+        OcrResult ocr;
+        ImageCanvas canvas;
         double scale = 1.0;
         Point dragStart;
         bool dragging;
@@ -567,20 +913,36 @@ namespace SnipRelay
         {
             this.img = img;
             Icon = Program.AppIcon;
-            Font = new Font("Microsoft YaHei UI", 9);
+            Theme.Apply(this);
             FormBorderStyle = FormBorderStyle.None;
             TopMost = true;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(img.Width, img.Height);
-            DoubleBuffered = true;
-            Cursor = Cursors.SizeAll;
+            ClientSize = new Size(img.Width + 2, img.Height + 2);
+            Padding = new Padding(1);
+            BackColor = Theme.Accent;
+            KeyPreview = true;
+
+            canvas = new ImageCanvas();
+            canvas.Image = img;
+            canvas.Dock = DockStyle.Fill;
+            canvas.MouseDown += CanvasMouseDown;
+            canvas.MouseMove += CanvasMouseMove;
+            canvas.MouseUp += delegate { dragging = false; };
+            canvas.MouseDoubleClick += delegate { if (!canvas.SelectMode) Close(); };
+            canvas.MouseWheel += CanvasWheel;
+            Controls.Add(canvas);
 
             ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Items.Add("📋 复制图片", null, delegate { Clipboard.SetImage(img); });
-            menu.Items.Add("💾 保存图片", null, delegate { ToolbarForm.SaveImage(img); });
-            menu.Items.Add("🔤 OCR 识别文字", null, delegate { RunOcr(false); });
-            menu.Items.Add("🌐 翻译", null, delegate { RunOcr(true); });
+            Theme.StyleMenu(menu);
+            menu.Items.Add("复制图片", null, delegate { Clipboard.SetImage(Current); });
+            menu.Items.Add("保存图片", null, delegate { ToolbarForm.SaveImage(Current); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("OCR 选字（在图上拖选）", null, delegate { ToggleSelect(); });
+            menu.Items.Add("复制全部文字", null, delegate { CopyAllText(); });
+            menu.Items.Add("翻译：原位替换", null, delegate { RunTranslate(true); });
+            menu.Items.Add("翻译：只显示译文", null, delegate { RunTranslate(false); });
+            menu.Items.Add("原文/译文切换", null, delegate { ToggleTranslated(); });
             menu.Items.Add(new ToolStripSeparator());
             foreach (int pct in new int[] { 100, 80, 60, 40 })
             {
@@ -591,48 +953,38 @@ namespace SnipRelay
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("关闭钉图（双击也可以）", null, delegate { Close(); });
             ContextMenuStrip = menu;
+            canvas.ContextMenuStrip = menu;
         }
 
-        void RunOcr(bool translate)
+        Bitmap Current { get { return showingTranslated && translatedImg != null ? translatedImg : img; } }
+        public void SetOcr(OcrResult r) { ocr = r; canvas.Words = r.Words; }
+        public void SetTranslated(Bitmap b)
         {
-            Bitmap copy = (Bitmap)img.Clone();
-            Config cfg = TrayApp.Cfg;
-            BusyRunner.Run(this, translate ? "正在 OCR + 翻译…" : "正在识别文字 OCR…",
-                delegate
-                {
-                    OcrResult ocr = OcrService.Recognize(copy, cfg);
-                    if (!translate) return new string[] { ocr.Engine, "", ocr.Text, "" };
-                    TranslateResult tr = TranslateService.Translate(ocr.Text, cfg);
-                    return new string[] { ocr.Engine, tr.Provider, ocr.Text, tr.Text };
-                },
-                delegate(string[] r)
-                {
-                    copy.Dispose();
-                    if (!translate) TextDialog.ShowText("OCR 结果（" + r[0] + "）", r[2]);
-                    else TextDialog.ShowText("翻译（OCR: " + r[0] + " · 翻译: " + r[1] + "）",
-                        "原文 Original:\n" + r[2] + "\n\n译文 Translated:\n" + r[3], r[3]);
-                });
+            translatedImg = b;
+            showingTranslated = true;
+            canvas.Image = b;
         }
 
         void ApplyScale()
         {
-            ClientSize = new Size(Math.Max(40, (int)(img.Width * scale)),
-                                  Math.Max(30, (int)(img.Height * scale)));
-            Invalidate();
+            ClientSize = new Size(Math.Max(42, (int)(img.Width * scale) + 2),
+                                  Math.Max(32, (int)(img.Height * scale) + 2));
         }
-        protected override void OnMouseDown(MouseEventArgs e)
+        void CanvasMouseDown(object sender, MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left) { dragging = true; dragStart = e.Location; }
+            if (e.Button == MouseButtons.Left && !canvas.SelectMode)
+            {
+                dragging = true;
+                dragStart = e.Location;
+            }
         }
-        protected override void OnMouseMove(MouseEventArgs e)
+        void CanvasMouseMove(object sender, MouseEventArgs e)
         {
             if (dragging)
                 Location = new Point(Location.X + e.X - dragStart.X,
                                      Location.Y + e.Y - dragStart.Y);
         }
-        protected override void OnMouseUp(MouseEventArgs e) { dragging = false; }
-        protected override void OnMouseDoubleClick(MouseEventArgs e) { Close(); }
-        protected override void OnMouseWheel(MouseEventArgs e)
+        void CanvasWheel(object sender, MouseEventArgs e)
         {
             if ((ModifierKeys & Keys.Control) == Keys.Control)
             {
@@ -644,15 +996,108 @@ namespace SnipRelay
             if (scale > 4) scale = 4;
             ApplyScale();
         }
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnKeyDown(KeyEventArgs e)
         {
-            e.Graphics.DrawImage(img, ClientRectangle);
-            using (Pen p = new Pen(Color.FromArgb(45, 212, 191), 1))
-                e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+            if (e.KeyCode == Keys.Escape && canvas.SelectMode) ToggleSelect();
+            else if (e.KeyCode == Keys.T) ToggleTranslated();
+            base.OnKeyDown(e);
+        }
+
+        OcrResult EnsureOcr()
+        {
+            if (ocr != null) return ocr;
+            using (Bitmap copy = (Bitmap)img.Clone())
+                ocr = OcrService.Recognize(copy, TrayApp.Cfg);
+            canvas.Words = ocr.Words;
+            return ocr;
+        }
+        void ToggleSelect()
+        {
+            if (canvas.SelectMode)
+            {
+                canvas.SelectMode = false;
+                canvas.Invalidate();
+                return;
+            }
+            BusyRunner.Run(this, "正在识别文字 OCR…",
+                delegate { OcrResult r = EnsureOcr(); return new string[] { r.Text }; },
+                delegate(string[] r)
+                {
+                    if (ocr.HasBoxes)
+                    {
+                        showingTranslated = false;
+                        canvas.Image = img;
+                        canvas.SelectMode = true;
+                        canvas.Focus();
+                        canvas.Invalidate();
+                    }
+                    else TextDialog.ShowText("OCR 结果", r[0]);
+                });
+        }
+        void CopyAllText()
+        {
+            BusyRunner.Run(this, "正在识别文字 OCR…",
+                delegate { return new string[] { EnsureOcr().Text }; },
+                delegate(string[] r)
+                {
+                    if (r[0].Length > 0) Clipboard.SetText(r[0]);
+                });
+        }
+        Bitmap pendingTranslated;
+        void RunTranslate(bool inplace)
+        {
+            BusyRunner.Run(this, "正在 OCR + 翻译…",
+                delegate
+                {
+                    OcrResult o = EnsureOcr();
+                    string provider;
+                    string[] lineTr = TranslateService.TranslateLines(
+                        o.Lines, TrayApp.Cfg, out provider);
+                    System.Text.StringBuilder tran = new System.Text.StringBuilder();
+                    foreach (string t in lineTr)
+                    {
+                        if (t == null) continue;
+                        if (tran.Length > 0) tran.Append('\n');
+                        tran.Append(t);
+                    }
+                    if (tran.Length == 0)
+                        throw new Exception("没有可翻译的文字行。OCR 原文：\n" + o.Text);
+                    if (inplace)
+                    {
+                        if (!o.HasBoxes)
+                            throw new Exception("当前 OCR 引擎没有文字坐标，无法原位替换。");
+                        pendingTranslated = TranslateService.RenderInPlace(img, o.Lines, lineTr);
+                    }
+                    return new string[] { provider, tran.ToString() };
+                },
+                delegate(string[] r)
+                {
+                    if (inplace && pendingTranslated != null)
+                    {
+                        if (translatedImg != null) translatedImg.Dispose();
+                        translatedImg = pendingTranslated;
+                        pendingTranslated = null;
+                        showingTranslated = true;
+                        canvas.SelectMode = false;
+                        canvas.Image = translatedImg;
+                        canvas.Invalidate();
+                    }
+                    else TextDialog.ShowText("译文（" + r[0] + "）", r[1], r[1]);
+                });
+        }
+        void ToggleTranslated()
+        {
+            if (translatedImg == null) return;
+            showingTranslated = !showingTranslated;
+            canvas.Image = Current;
+            canvas.Invalidate();
         }
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            canvas.Image = null;
             img.Dispose();
+            if (translatedImg != null) translatedImg.Dispose();
+            if (pendingTranslated != null) pendingTranslated.Dispose();
             base.OnFormClosed(e);
         }
     }
@@ -671,7 +1116,7 @@ namespace SnipRelay
         {
             Text = title;
             Icon = Program.AppIcon;
-            Font = new Font("Microsoft YaHei UI", 10);
+            Theme.Apply(this);
             TopMost = true;
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(580, 440);
@@ -679,24 +1124,84 @@ namespace SnipRelay
             box.Multiline = true;
             box.ReadOnly = true;
             box.ScrollBars = ScrollBars.Vertical;
-            box.Bounds = new Rectangle(10, 10, 560, 368);
+            box.Bounds = new Rectangle(12, 12, 556, 364);
+            box.Font = Theme.UiCjk(10.5f);
+            Theme.StyleInput(box);
             box.Text = text.Replace("\n", "\r\n");
             Controls.Add(box);
-            Button copy = new Button();
-            copy.Text = "📋 复制" + (copyText != text ? "译文" : "全部");
-            copy.Bounds = new Rectangle(10, 390, 130, 36);
+            UiButton copy = new UiButton();
+            copy.Glyph = "\uE8C8";
+            copy.Text = "复制" + (copyText != text ? "译文" : "全部");
+            copy.Primary = true;
+            copy.Bounds = new Rectangle(12, 388, 140, 38);
             copy.Click += delegate
             {
                 if (copyText.Length > 0) Clipboard.SetText(copyText);
-                copy.Text = "✓ 已复制";
+                copy.Text = "已复制 ✓";
             };
             Controls.Add(copy);
-            Button close = new Button();
+            UiButton close = new UiButton();
             close.Text = "关闭";
-            close.Bounds = new Rectangle(460, 390, 110, 36);
+            close.Bounds = new Rectangle(456, 388, 112, 38);
             close.Click += delegate { Close(); };
             Controls.Add(close);
-            AcceptButton = close;
+        }
+    }
+
+    // ---------- CI self-test: pure logic, no GUI/network ----------
+    static class SelfTest
+    {
+        public static int Run()
+        {
+            List<string> fails = new List<string>();
+            // PostProcess merges CJK spaces
+            string pp = OcrService.PostProcess("你 好 世 界 hello  world\n\n第 二 行");
+            if (pp != "你好世界 hello world\n第二行") fails.Add("PostProcess: " + pp);
+            // IsTranslatable filter
+            if (OcrService.IsTranslatable(new OcrLine { Text = "12345", Conf = 90 })) fails.Add("digits");
+            if (OcrService.IsTranslatable(new OcrLine { Text = "★ ● ■", Conf = 90 })) fails.Add("symbols");
+            if (OcrService.IsTranslatable(new OcrLine { Text = "x", Conf = 90 })) fails.Add("onechar");
+            if (OcrService.IsTranslatable(new OcrLine { Text = "Hello world", Conf = 10 })) fails.Add("lowconf");
+            if (!OcrService.IsTranslatable(new OcrLine { Text = "Hello world", Conf = 90 })) fails.Add("english");
+            if (!OcrService.IsTranslatable(new OcrLine { Text = "你好世界", Conf = 90 })) fails.Add("chinese");
+            // TSV parse with boxes + scale mapping + junk drop
+            string tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n" +
+                "5\t1\t1\t1\t1\t1\t100\t50\t80\t30\t95\tHello\n" +
+                "5\t1\t1\t1\t1\t2\t200\t50\t90\t30\t92\tworld\n" +
+                "5\t1\t1\t1\t2\t1\t100\t120\t60\t30\t10\tjunk\n" +
+                "5\t1\t1\t1\t2\t2\t180\t120\t120\t30\t88\t你好世界\n";
+            OcrResult r = OcrService.ParseTsv(tsv, 2.0);
+            if (r.Words.Count != 3) fails.Add("tsv words=" + r.Words.Count);
+            if (r.Lines.Count != 2) fails.Add("tsv lines=" + r.Lines.Count);
+            if (r.Words.Count > 0 && (r.Words[0].Box.X != 50 || r.Words[0].Box.Y != 25))
+                fails.Add("tsv scale box=" + r.Words[0].Box);
+            if (!r.Text.Contains("Hello world")) fails.Add("tsv text=" + r.Text);
+            // In-place render produces a changed bitmap, original untouched
+            using (Bitmap img = new Bitmap(400, 120))
+            {
+                using (Graphics g = Graphics.FromImage(img))
+                {
+                    g.Clear(Color.White);
+                    g.FillRectangle(Brushes.Black, 20, 20, 200, 30);
+                }
+                List<OcrLine> lines = new List<OcrLine>
+                {
+                    new OcrLine { Text = "Hello", Box = new Rectangle(20, 20, 200, 30), Conf = 90 },
+                    new OcrLine { Text = "123", Box = new Rectangle(20, 70, 60, 20), Conf = 90 },
+                };
+                using (Bitmap outImg = TranslateService.RenderInPlace(
+                    img, lines, new string[] { "你好", null }))
+                {
+                    if (outImg.GetPixel(25, 25).ToArgb() == Color.Black.ToArgb() &&
+                        outImg.GetPixel(100, 35).ToArgb() == Color.Black.ToArgb())
+                        fails.Add("render did not paint over");
+                }
+            }
+            string msg = fails.Count == 0
+                ? "SELFTEST PASSED"
+                : "SELFTEST FAILED: " + string.Join("; ", fails.ToArray());
+            try { File.WriteAllText("selftest-result.txt", msg); } catch { }
+            return fails.Count == 0 ? 0 : 1;
         }
     }
 
@@ -714,7 +1219,7 @@ namespace SnipRelay
         {
             Text = welcome ? "欢迎使用 SnipRelay" : "SnipRelay 使用说明 / 关于";
             Icon = Program.AppIcon;
-            Font = new Font("Microsoft YaHei UI", 10);
+            Theme.Apply(this);
             TopMost = true;
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(640, 560);
@@ -727,12 +1232,13 @@ namespace SnipRelay
 
             Label title = new Label();
             title.Text = "SnipRelay v" + Program.Version + " — 免费便携截图工具";
-            title.Font = new Font("Microsoft YaHei UI", 15, FontStyle.Bold);
+            title.Font = Theme.UiCjk(15, FontStyle.Bold); title.ForeColor = Theme.Text;
             title.Bounds = new Rectangle(92, 22, 530, 34);
             Controls.Add(title);
             Label sub = new Label();
             sub.Text = "截图 · 钉图 · OCR 识别文字 · 翻译，单文件 exe 免安装。";
             sub.Bounds = new Rectangle(94, 56, 530, 24);
+            sub.ForeColor = Theme.SubText;
             Controls.Add(sub);
 
             TextBox box = new TextBox();
@@ -740,11 +1246,13 @@ namespace SnipRelay
             box.ReadOnly = true;
             box.ScrollBars = ScrollBars.Vertical;
             box.Bounds = new Rectangle(16, 92, 608, 404);
+            Theme.StyleInput(box);
             box.Text = HelpText.Replace("\n", "\r\n");
             Controls.Add(box);
 
-            Button settings = new Button();
-            settings.Text = "⚙ 打开设置";
+            UiButton settings = new UiButton();
+            settings.Glyph = "\uE713";
+            settings.Text = "打开设置";
             settings.Bounds = new Rectangle(16, 508, 140, 38);
             settings.Click += delegate
             {
@@ -753,12 +1261,12 @@ namespace SnipRelay
             };
             Controls.Add(settings);
 
-            Button close = new Button();
+            UiButton close = new UiButton();
+            close.Primary = true;
             close.Text = welcome ? "开始使用" : "关闭";
             close.Bounds = new Rectangle(484, 508, 140, 38);
             close.Click += delegate { Close(); };
             Controls.Add(close);
-            AcceptButton = close;
         }
 
         public static string HelpText
@@ -773,11 +1281,11 @@ namespace SnipRelay
 "  双击托盘图标      区域截图\n" +
 "  右键托盘图标      设置 / 说明 / 开机自启 / 退出\n" +
 "\n【截图后工具条】\n" +
-"  💾 保存   保存为 PNG/JPEG（设置里可定目录和格式）\n" +
-"  📋 复制   复制图片到剪贴板，可直接粘贴到微信/Word 等\n" +
-"  📌 钉住   截图悬浮置顶：拖动移动，滚轮缩放，Ctrl+滚轮调透明度，双击关闭，右键菜单有 OCR/翻译\n" +
-"  🔤 OCR    识别图片中的文字，结果可一键复制\n" +
-"  🌐 翻译   先 OCR 再翻译，中文→英文，其他→中文（目标语言可在设置改）\n" +
+"  保存     保存为 PNG/JPEG（设置里可定目录和格式）\n" +
+"  复制     复制图片到剪贴板，可直接粘贴到微信/Word 等\n" +
+"  钉住     截图悬浮置顶：拖动移动，滚轮缩放，Ctrl+滚轮调透明度，双击关闭；右键菜单有 OCR选字/原位翻译，T 键切换原文/译文\n" +
+"  OCR选字  在截图上直接拖选文字，Ctrl+A 全选，Ctrl+C 复制（截图后已后台预识别）\n" +
+"  翻译     只翻译文字行（图标/数字/符号自动跳过）；可选原位替换译文盖在截图上，或只显示译文；原文/译文一键切换\n" +
 "\n【OCR 四级引擎】（自动按顺序尝试，任一成功即用，失败会显示原因）\n" +
 "  1. Tesseract 离线 OCR：便携 zip 版自带中英引擎，离线免费，不依赖系统语言包。\n" +
 "     单 exe 版没有此引擎，请下载 sniprelay-portable.zip 解压使用。\n" +

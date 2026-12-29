@@ -32,3 +32,11 @@ ai_api_key=
 
 autostart=0
 first_run_done=0
+
+# Theme: auto (follow Windows) | dark | light
+theme=auto
+# Pre-run OCR in background after capture; race Tesseract vs Windows OCR
+ocr_preload=1
+ocr_parallel=1
+# Translation display: inplace (replace text on image) | text (translation only)
+translate_mode=inplace
