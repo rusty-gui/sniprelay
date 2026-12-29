@@ -145,7 +145,7 @@ jobs:
           }
           Write-Host "OCR self-test PASSED"
           # TSV word-box self-test (select-on-image + in-place translate need boxes)
-          $tsv = & portable/tesseract/tesseract.exe ocr-test.png stdout -l eng --oem 1 --psm 6 tsv --tessdata-dir portable/tesseract/tessdata
+          $tsv = & portable/tesseract/tesseract.exe ocr-test.png stdout -l eng --oem 1 --psm 6 -c tessedit_create_tsv=1 --tessdata-dir portable/tesseract/tessdata
           $wordRows = $tsv | Select-String -Pattern "^5\t"
           Write-Host "TSV word rows: $($wordRows.Count)"
           if ($wordRows.Count -lt 3) { Write-Error "TSV self-test FAILED"; exit 1 }

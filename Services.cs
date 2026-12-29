@@ -556,10 +556,11 @@ namespace SnipRelay
                 double scale;
                 using (Bitmap prep = ImgUtil.PrepareForOcr(img, out scale))
                     prep.Save(tmp, ImageFormat.Png);
-                // tsv output carries word-level boxes + confidence for
+                // TSV output (via -c, the bundled tessdata has no configs/tsv file)
+                // carries word-level boxes + confidence for
                 // select-on-image; --oem 1 = LSTM only (fastest accurate).
                 string args = "\"" + tmp + "\" stdout -l " + lang +
-                              " --oem 1 --psm 6 tsv";
+                              " --oem 1 --psm 6 -c tessedit_create_tsv=1";
                 if (Directory.Exists(tessdata))
                     args += " --tessdata-dir \"" + tessdata + "\"";
                 ProcessStartInfo psi = new ProcessStartInfo(exe, args);
